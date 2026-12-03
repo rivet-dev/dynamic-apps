@@ -74,6 +74,11 @@ export interface AppState {
 	publicToken?: string | null;
 	publishSequence?: number;
 	latestPublishSequence?: number;
+	/**
+	 * Whether the in-progress publish provisions an app namespace.
+	 * Missing on actors saved before this field means true.
+	 */
+	createNamespace?: boolean;
 }
 
 export interface DynamicAppsActors {
@@ -603,14 +608,16 @@ async function beginReleasePublishLocked(
 	const regions = normalizeRegions(input.regions, c.region);
 	const scaling = normalizeScaling(input.scaling);
 	// createNamespace: false disables provisioning entirely; unset keeps the
-	// default behavior of giving every app its own stable namespace.
-	const runtime =
-		input.createNamespace === false
-			? unprovisionedAppNamespace(appId)
-			: await provisionAppNamespace(appId, resolveDefaultRivetConnection(), {
-					namespace: state.namespace,
-					cloudNamespace: state.cloudNamespace,
-				});
+	// default behavior of giving every app its own stable namespace. Persist
+	// the choice so commit honors it after the chunked upload.
+	const createNamespace = input.createNamespace !== false;
+	state.createNamespace = createNamespace;
+	const runtime = createNamespace
+		? await provisionAppNamespace(appId, resolveDefaultRivetConnection(), {
+				namespace: state.namespace,
+				cloudNamespace: state.cloudNamespace,
+			})
+		: unprovisionedAppNamespace(appId);
 	state.namespace = runtime.namespace;
 	state.cloudNamespace = runtime.cloudNamespace ?? null;
 	state.runnerToken = runtime.runnerToken ?? null;
@@ -799,14 +806,14 @@ async function commitReleasePublishLocked(
 	const appId = c.key[0];
 	if (!appId)
 		fail("dynamic_apps_invalid_app_id", "application actor key is missing");
-	const runtime = await provisionAppNamespace(
-		appId,
-		resolveDefaultRivetConnection(),
-		{
-			namespace: state.namespace,
-			cloudNamespace: state.cloudNamespace,
-		},
-	);
+	// Older actor state omits createNamespace and keeps provisioning.
+	const runtime =
+		state.createNamespace === false
+			? unprovisionedAppNamespace(appId)
+			: await provisionAppNamespace(appId, resolveDefaultRivetConnection(), {
+					namespace: state.namespace,
+					cloudNamespace: state.cloudNamespace,
+				});
 	state.namespace = runtime.namespace;
 	state.cloudNamespace = runtime.cloudNamespace ?? null;
 	state.runnerToken = runtime.runnerToken ?? null;
@@ -966,6 +973,7 @@ export function createAppsActors(
 			publicToken: null,
 			publishSequence: 0,
 			latestPublishSequence: 0,
+			createNamespace: true,
 		}),
 		actions: {
 			beginReleasePublish: (
