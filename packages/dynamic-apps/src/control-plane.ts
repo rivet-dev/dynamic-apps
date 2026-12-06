@@ -6,6 +6,7 @@ import { appRunnerPool, ensureServerlessRunnerConfig } from "./runtime.js";
 const DEFAULT_ENDPOINT = "http://localhost:6420";
 const DEFAULT_CLOUD_ENDPOINT = "https://cloud-api.rivet.dev";
 const MAX_CONTROL_RESPONSE_BYTES = 1024 * 1024;
+const MAX_REJECTION_SNIFF_BYTES = 8 * 1024;
 
 export interface ResolvedRivetConnection {
 	endpoint: string;
@@ -240,6 +241,39 @@ async function provisionCloudNamespace(
 	};
 }
 
+/** True when Engine 3 rejected `display_name` as an unknown create field. */
+async function responseRejectsDisplayName(
+	response: Response,
+): Promise<boolean> {
+	if (response.status !== 422 || !response.body) return false;
+	const declared = Number(response.headers.get("content-length") ?? Number.NaN);
+	if (Number.isFinite(declared) && declared > MAX_REJECTION_SNIFF_BYTES) {
+		return false;
+	}
+	const reader = response.clone().body?.getReader();
+	if (!reader) return false;
+	const chunks: Uint8Array[] = [];
+	let bytes = 0;
+	try {
+		for (;;) {
+			const { value, done } = await reader.read();
+			if (done) break;
+			bytes += value.byteLength;
+			if (bytes > MAX_REJECTION_SNIFF_BYTES) {
+				await reader.cancel();
+				return false;
+			}
+			chunks.push(value);
+		}
+	} catch {
+		return false;
+	} finally {
+		reader.releaseLock();
+	}
+	const text = new TextDecoder().decode(Buffer.concat(chunks));
+	return text.includes("unknown field `display_name`");
+}
+
 /** Idempotently provisions the isolated application namespace. */
 export async function provisionAppNamespace(
 	appId: string,
@@ -276,17 +310,23 @@ export async function provisionAppNamespace(
 	};
 
 	if (!(await lookup())) {
-		const response = await controlFetch(
-			new URL("/namespaces", connection.endpoint),
-			{
+		const createUrl = new URL("/namespaces", connection.endpoint);
+		const postNamespace = (body: { name: string; display_name?: string }) =>
+			controlFetch(createUrl, {
 				method: "POST",
 				headers,
-				body: JSON.stringify({
-					name: namespace,
-					display_name: `Dynamic App ${appId}`,
-				}),
-			},
-		);
+				body: JSON.stringify(body),
+			});
+		// Engine 2 requires display_name. Engine 3 rejects that field, so a
+		// 422 that names it is retried with the name alone.
+		let response = await postNamespace({
+			name: namespace,
+			display_name: `Dynamic App ${appId}`,
+		});
+		if (await responseRejectsDisplayName(response)) {
+			if (response.body) await response.body.cancel();
+			response = await postNamespace({ name: namespace });
+		}
 		if (!response.ok && !(await lookup())) {
 			throw new DynamicAppsError(
 				"dynamic_apps_namespace_create_failed",
