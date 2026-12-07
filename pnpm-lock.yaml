@@ -18,6 +18,22 @@ importers:
         specifier: ^5.9.2
         version: 5.9.3
 
+  packages/dynamic-apps:
+    dependencies:
+      rivetkit:
+        specifier: 3.0.0
+        version: 3.0.0
+    devDependencies:
+      '@types/node':
+        specifier: ^22.19.15
+        version: 22.20.7
+      typescript:
+        specifier: ^5.9.2
+        version: 5.9.3
+      vitest:
+        specifier: ^3.2.4
+        version: 3.2.7(@types/node@22.20.7)(yaml@2.9.1)
+
   tests/e2e:
     devDependencies:
       '@types/node':

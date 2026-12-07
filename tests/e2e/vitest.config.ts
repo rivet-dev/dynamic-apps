@@ -1,6 +1,15 @@
+import { fileURLToPath } from "node:url";
 import { defineConfig } from "vitest/config";
 
 export default defineConfig({
+	resolve: {
+		alias: {
+			// The SDK's source, so a run needs no build.
+			"@rivet-dev/dynamic-apps": fileURLToPath(
+				new URL("../../packages/dynamic-apps/src/index.ts", import.meta.url),
+			),
+		},
+	},
 	test: {
 		include: ["*.test.ts"],
 		globalSetup: ["./global-setup.ts"],

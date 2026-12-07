@@ -1,0 +1,41 @@
+{
+	"name": "@rivet-dev/dynamic-apps",
+	"version": "0.4.0",
+	"description": "Deploy and run user-generated RivetKit apps on Rivet.",
+	"license": "Apache-2.0",
+	"repository": {
+		"type": "git",
+		"url": "https://github.com/rivet-dev/dynamic-apps.git",
+		"directory": "packages/dynamic-apps"
+	},
+	"type": "module",
+	"sideEffects": false,
+	"files": [
+		"dist",
+		"package.json"
+	],
+	"exports": {
+		".": {
+			"import": {
+				"types": "./dist/index.d.ts",
+				"default": "./dist/index.js"
+			}
+		}
+	},
+	"engines": {
+		"node": ">=22.0.0"
+	},
+	"scripts": {
+		"build": "tsc -p tsconfig.build.json",
+		"check-types": "tsc --noEmit",
+		"test": "vitest run"
+	},
+	"dependencies": {
+		"rivetkit": "3.0.0"
+	},
+	"devDependencies": {
+		"@types/node": "^22.19.15",
+		"typescript": "^5.9.2",
+		"vitest": "^3.2.4"
+	}
+}
