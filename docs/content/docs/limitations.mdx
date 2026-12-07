@@ -1,0 +1,56 @@
+---
+title: "Limitations"
+description: "What Dynamic Apps does not do yet, and the limits to design around."
+---
+
+Dynamic Apps is new. These are the limitations we know about and accept for
+now.
+
+## Accepted limitations
+
+1. **No secrets.** An app's `env` values are plain text, and anyone with your
+   Rivet token can read them back. Do not put credentials in them.
+2. **App code cannot call your server through Rivet.** There are no host
+   functions. An app that needs your API calls it over the network, with
+   `vm.network` set to `allow`.
+3. **Actors are placed by count, not by memory.** Rivet fills a node up to
+   `maxActorsPerNode` without looking at how much memory the actors use.
+   Choose a count that fits in `vm.memoryMb`. We recommend 128 MB VMs.
+4. **HTTP VMs keep no state.** An app's HTTP server may run in several VMs,
+   and an idle VM is stopped. Values kept in memory are not shared and do not
+   last. Keep state in actors.
+5. **HTTP takes one more hop.** A request goes from your server to Rivet
+   Services and then to the app.
+6. **An HTTP handler that calls an actor crosses two VMs:** the one that runs
+   the handler, then the node that runs the actor. A client that connects to
+   an actor directly does not.
+7. **Cold starts.** The first actor call to an idle app waits for a node to
+   start. The first HTTP request for a release waits for a VM to start and to
+   download the app.
+8. **Every actor counts the same** toward `maxActorsPerNode`, whether it is
+   busy or idle but awake.
+9. **A node that cannot run actors is not detected.** If an app's code starts
+   but its actors fail to start, Rivet keeps sending actors to that node.
+10. **Rivet updates move actors.** When Rivet Services is updated, every
+    app's actors sleep and wake on new nodes. State is kept and `onSleep`
+    runs. Connections reconnect.
+11. **No CPU limit per VM.** `vm.memoryMb` is the only resource setting.
+12. **Logs are best effort.** An app keeps a capped window of recent rows, and
+    lines past a VM's rate limit are dropped. See [Logs](/dynamic-apps/docs/logs).
+
+## Other limits
+
+- **`Authorization` is not passed to the app.** The header carries your Rivet
+  token on the way to Rivet. Send the user's identity in another header. See
+  [HTTP](/dynamic-apps/docs/http).
+- **An HTTP request body is at most 512 KiB.**
+- **Static files are served by the app.** There is no separate asset hosting
+  yet. Ship files in the app's source and serve them from its HTTP server.
+- **Native addons are not supported.** A build fails when a dependency ships
+  one.
+- **An app id cannot be reused after `delete`.** Ids are 1 to 48 characters of
+  `a-z`, `0-9` and `-`, and do not end with `-`.
+- **Actor tokens last at most 24 hours.**
+- **Source, build and log sizes are capped.** See
+  [Deploying and Releases](/dynamic-apps/docs/deploy#limits) and
+  [Logs](/dynamic-apps/docs/logs#limits).

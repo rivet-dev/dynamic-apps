@@ -1,0 +1,70 @@
+---
+title: "Logs"
+description: "Read and follow what an app's build, nodes and HTTP server print."
+---
+
+Rivet collects what an app prints to stdout and stderr, and the output of its
+builds. `apps.logs(id)` reads it as rows, oldest first.
+
+```ts
+import { createDynamicApps } from "@rivet-dev/dynamic-apps";
+
+const apps = createDynamicApps({
+  endpoint: process.env.RIVET_ENDPOINT!,
+  token: process.env.RIVET_TOKEN!,
+  servicesEndpoint: process.env.RIVET_SERVICES_ENDPOINT,
+});
+```
+
+## Read the logs
+
+```ts
+let lastSeq = 0;
+for await (const row of apps.logs("my-app")) {
+  console.log(new Date(row.tsMs).toISOString(), row.source, row.message);
+  lastSeq = row.seq;
+}
+```
+
+The loop ends at the newest row. Each row has these fields:
+
+| Field | Meaning |
+| --- | --- |
+| `seq` | The row's number. It only goes up. |
+| `tsMs` | When the line was printed, in milliseconds since 1970. |
+| `source` | `build` for a build, `node` for the app's actors, `http` for its HTTP server. |
+| `stream` | `stdout` or `stderr`. `agentos` marks a notice from Rivet, such as dropped lines. |
+| `node` | The id of the node that printed the line, when `source` is `node`. |
+| `release` | The release that printed the line. |
+| `message` | One line of output. |
+
+## Follow the logs
+
+With `follow`, the loop waits for new rows. Pass `afterSeq` to start after a
+row you have already seen, and a `signal` to stop.
+
+```ts
+const stop = new AbortController();
+setTimeout(() => stop.abort(), 10_000);
+
+for await (const row of apps.logs("my-app", {
+  follow: true,
+  afterSeq: lastSeq,
+  signal: stop.signal,
+})) {
+  console.log(row.message);
+}
+```
+
+Leaving the loop with `break` also stops it.
+
+## Limits
+
+Logs are best effort and meant for debugging, not for records you must keep.
+
+- An app keeps its newest 10,000 rows, or 8 MiB if that is less. Older rows
+  are dropped.
+- A line over 64 KiB is cut and ends with ` [truncated]`.
+- Each VM may send about 64 KiB of output a second, with short bursts above
+  that. Lines past the limit are dropped, and a notice row says how many.
+- Logs are deleted with the app.

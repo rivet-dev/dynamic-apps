@@ -1,0 +1,83 @@
+---
+title: "HTTP"
+description: "Send HTTP requests to an app from your server with apps.fetch."
+---
+
+`apps.fetch(id, request)` sends a `Request` to an app and returns the app's
+`Response`. Call it from your server, after you have checked who is asking.
+Apps have no public URL of their own.
+
+```ts
+import { createDynamicApps } from "@rivet-dev/dynamic-apps";
+
+const apps = createDynamicApps({
+  endpoint: process.env.RIVET_ENDPOINT!,
+  token: process.env.RIVET_TOKEN!,
+  servicesEndpoint: process.env.RIVET_SERVICES_ENDPOINT,
+});
+```
+
+## Guard, then forward
+
+Your server decides who may reach which app. This handler serves an app under
+`/apps/my-app/` and tells the app who the user is in a header.
+
+```ts
+async function handle(request: Request): Promise<Response> {
+  const userId = request.headers.get("x-session-user"); // Use your own auth.
+  if (!userId) return new Response("sign in first", { status: 401 });
+
+  // The app sees the path and query of the request you pass.
+  const url = new URL(request.url);
+  url.pathname = url.pathname.replace(/^\/apps\/my-app/, "") || "/";
+
+  const forwarded = new Request(url, request);
+  forwarded.headers.set("x-user-id", userId);
+  return apps.fetch("my-app", forwarded);
+}
+
+const response = await handle(
+  new Request("https://example.com/apps/my-app/visits", {
+    headers: { "x-session-user": "user-1" },
+  }),
+);
+console.log(response.status, await response.text()); // 200 visit 1
+```
+
+The app gets the request's method, path, query, headers and body. Two headers
+are not passed on: `Host`, and `Authorization`, which carries your Rivet token
+on the way. Send the user's identity in a header of your own.
+
+The response streams, so server-sent events work.
+
+## What the app does
+
+The app starts an HTTP server on the port in `PORT`, as in the
+[Quickstart](/dynamic-apps/docs/quickstart). Any Node.js HTTP server or
+framework works.
+
+Rivet runs the server in a VM that is separate from the app's actors and
+starts it on the first request. The VM is stopped when it is idle and each
+release has its own, so keep nothing in memory between requests. Put state in
+an actor and call it from the handler, as the `/visits` route of the
+Quickstart app does.
+
+## Errors Rivet returns
+
+When the app answers, you get the app's status code. Rivet itself answers with
+a JSON body of `code` and `message` in these cases:
+
+| Status | Meaning |
+| --- | --- |
+| 401 | The token is missing or wrong. |
+| 404 | The app does not exist or has no active release. |
+| 413 | The request body is over 512 KiB. |
+| 502 | The app did not start or did not answer. |
+
+```ts
+const missing = await apps.fetch(
+  "my-app-that-does-not-exist",
+  new Request("https://example.com/"),
+);
+console.log(missing.status); // 404
+```

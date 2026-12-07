@@ -1,0 +1,135 @@
+---
+title: "Quickstart"
+description: "Deploy a RivetKit app from its source files, send it a request, and call one of its actors."
+---
+
+Dynamic Apps runs apps you did not write ahead of time, such as apps your
+users or an LLM generate. You give Rivet an app's source files. Rivet builds
+them, runs the app in isolated VMs, and scales it to zero when nobody uses it.
+
+An app is an ordinary [RivetKit](https://rivet.dev/docs/actors) project. It
+needs no changes to run here.
+
+## 1. Install
+
+Use Node.js 22 or newer on your server.
+
+```sh
+npm add @rivet-dev/dynamic-apps rivetkit
+```
+
+## 2. Write an app
+
+This app has one actor and a small HTTP server. The server listens on the port
+Rivet gives it in `PORT`.
+
+```json my-app/package.json
+{
+  "name": "my-app",
+  "private": true,
+  "type": "module",
+  "dependencies": {
+    "rivetkit": "^3.0.0"
+  }
+}
+```
+
+```ts my-app/src/index.ts
+import { createServer } from "node:http";
+import { actor, setup } from "rivetkit";
+import { createClient } from "rivetkit/client";
+
+const counter = actor({
+  state: { count: 0 },
+  actions: {
+    increment: (c, by: number = 1) => {
+      c.state.count += by;
+      c.broadcast("count", c.state.count);
+      return c.state.count;
+    },
+  },
+});
+
+export const registry = setup({ use: { counter } });
+registry.start();
+
+const client = createClient<typeof registry>();
+
+createServer(async (request, response) => {
+  console.log(request.method, request.url);
+  if (request.url === "/visits") {
+    const visits = await client.counter.getOrCreate(["visits"]).increment(1);
+    response.end(`visit ${visits}`);
+    return;
+  }
+  response.end("hello from my-app");
+}).listen(Number(process.env.PORT));
+```
+
+## 3. Create the app and deploy it
+
+Run this on your server. `endpoint` and `token` come from your Rivet project.
+`servicesEndpoint` is the address where Rivet Services answers HTTP. Only
+`fetch` needs it.
+
+```ts
+import { readFile } from "node:fs/promises";
+import { createDynamicApps } from "@rivet-dev/dynamic-apps";
+
+const apps = createDynamicApps({
+  endpoint: process.env.RIVET_ENDPOINT!,
+  token: process.env.RIVET_TOKEN!,
+  servicesEndpoint: process.env.RIVET_SERVICES_ENDPOINT,
+});
+
+await apps.create("my-app");
+
+const release = await apps.deploy("my-app", {
+  source: {
+    "package.json": await readFile("my-app/package.json"),
+    "src/index.ts": await readFile("my-app/src/index.ts"),
+  },
+});
+console.log(release.status); // active
+```
+
+`deploy` installs the app's dependencies, bundles it, and returns when the new
+release serves the app. The first build of an app takes a minute or two.
+
+## 4. Send it a request
+
+```ts
+const response = await apps.fetch(
+  "my-app",
+  new Request("https://example.com/"),
+);
+console.log(await response.text()); // hello from my-app
+```
+
+Rivet starts a VM for the app on the first request and reuses it for the next
+ones. See [HTTP](/dynamic-apps/docs/http).
+
+## 5. Call an actor
+
+```ts
+const client = apps.client("my-app");
+const count = await client.counter.getOrCreate(["room-1"]).increment(1);
+console.log(count); // 1
+```
+
+The first call starts a node for the app's actors and waits for it. See
+[Actors and Tokens](/dynamic-apps/docs/actors) to reach actors from a browser.
+
+## 6. Read its logs
+
+```ts
+for await (const row of apps.logs("my-app")) {
+  console.log(row.source, row.message);
+}
+```
+
+## Next steps
+
+- [Deploying and Releases](/dynamic-apps/docs/deploy): roll back, and reuse a build in another app.
+- [Scaling](/dynamic-apps/docs/scaling): set how many nodes an app may use.
+- [Limitations](/dynamic-apps/docs/limitations): what Dynamic Apps does not do yet.

@@ -1,0 +1,74 @@
+---
+title: "Actors and Tokens"
+description: "Call an app's actors from your server, and let a browser reach one actor with a short-lived token."
+---
+
+An app defines its actors with [RivetKit](https://rivet.dev/docs/actors),
+exactly as it would anywhere else. Each app has its own Rivet namespace, so
+one app's actors are never visible to another app.
+
+```ts
+import { createDynamicApps } from "@rivet-dev/dynamic-apps";
+import { createClient } from "rivetkit/client";
+
+const apps = createDynamicApps({
+  endpoint: process.env.RIVET_ENDPOINT!,
+  token: process.env.RIVET_TOKEN!,
+  servicesEndpoint: process.env.RIVET_SERVICES_ENDPOINT,
+});
+```
+
+## Call actors from your server
+
+`apps.client(id)` returns a RivetKit client for the app's actors. It uses your
+Rivet token, so keep it on the server.
+
+```ts
+const client = apps.client("my-app");
+const room = client.counter.getOrCreate(["room-1"]);
+console.log(await room.increment(5)); // 5
+```
+
+## Let a browser reach one actor
+
+Never send your Rivet token to a browser. Mint an **actor token** on your
+server instead. It opens one actor and nothing else.
+
+```ts
+const grant = await apps.actorToken("my-app", {
+  actor: { name: "counter", key: ["room-1"] },
+  ttlSeconds: 600,
+});
+// Send grant.token, grant.actorId and grant.namespace to the browser.
+```
+
+In the browser, connect with the token and the actor's id:
+
+```ts
+const browser = createClient({
+  endpoint: process.env.RIVET_ENDPOINT!, // Your Rivet endpoint.
+  token: grant.token,
+  namespace: grant.namespace,
+});
+
+const connection = browser.counter.getForId(grant.actorId).connect();
+connection.on("count", (count: number) => console.log("count is", count));
+await connection.increment(1); // count is 6
+```
+
+Close the connection when the page no longer needs it:
+
+```ts
+await connection.dispose();
+```
+
+Things to know about actor tokens:
+
+- **One actor per token.** The token names the actor by id. Use `getForId`;
+  looking an actor up by key is refused.
+- **They expire.** `ttlSeconds` defaults to 900 (15 minutes) and can be at
+  most 86,400 (24 hours). Mint a new one before it runs out.
+- **Minting creates the actor** if it does not exist yet, which can start a
+  node for the app.
+- **Check the user first.** Anyone who holds the token can call every action
+  of that actor until it expires.
