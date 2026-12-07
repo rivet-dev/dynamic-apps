@@ -235,6 +235,24 @@ export async function stopServices(
 	return Date.now() - started;
 }
 
+/** The live processes a stack on this port started, and their children. */
+export function stackPids(port: number): number[] {
+	const marker = `${MARKER}=${port}`;
+	const pids: number[] = [];
+	for (const entry of readdirSync("/proc")) {
+		if (!/^\d+$/.test(entry)) continue;
+		try {
+			const environ = readFileSync(`/proc/${entry}/environ`, "utf8");
+			if (environ.split("\0").includes(marker) && isRunning(Number(entry))) {
+				pids.push(Number(entry));
+			}
+		} catch {
+			// Not ours to read, or it exited during the scan.
+		}
+	}
+	return pids;
+}
+
 /** Kills every process a stack on this port started, and their children. */
 export function killStack(port: number): void {
 	const marker = `${MARKER}=${port}`;
