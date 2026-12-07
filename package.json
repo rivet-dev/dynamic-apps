@@ -11,7 +11,8 @@
 		"lint": "pnpm biome check .",
 		"fmt": "pnpm biome check --write --diagnostic-level=error .",
 		"test": "pnpm -r --if-present test",
-		"test:e2e": "pnpm --filter @rivet-dev/dynamic-apps-e2e e2e"
+		"test:e2e": "pnpm --filter @rivet-dev/dynamic-apps-e2e e2e",
+		"load": "pnpm --filter @rivet-dev/dynamic-apps-load load"
 	},
 	"devDependencies": {
 		"@biomejs/biome": "2.4.10",
