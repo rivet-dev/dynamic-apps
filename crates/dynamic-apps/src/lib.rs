@@ -1,0 +1,122 @@
+#![forbid(unsafe_code)]
+
+//! Dynamic Apps for Rivet Services: the actors that own apps and the HTTP
+//! routes in front of them. Services registers the actors and mounts the
+//! router, the way it does for `rivet-durable-streams`.
+
+mod engine;
+mod error;
+mod names;
+
+use std::sync::{Arc, OnceLock};
+
+use anyhow::Result;
+use async_trait::async_trait;
+use axum::Router;
+use futures_util::stream::BoxStream;
+use rivetkit::Registry;
+use rivetkit_client::Client;
+
+pub use engine::{
+	DesiredNodesConfig, Engine, EngineClient, EngineError, Grant, GrantTarget, Pool, PoolConfig,
+	PoolNode, PoolStats, TokenRequest,
+};
+pub use names::{namespace, validate_app_id, APP_ACTOR, LOGS_ACTOR, POOL, RELEASE_ACTOR};
+
+/// The names of the actors `register` adds.
+pub const ACTOR_NAMES: &[&str] = &[];
+
+#[derive(Clone)]
+pub struct DynamicAppsConfig {
+	/// The Engine's API. `RIVET_ENDPOINT` in Services.
+	pub engine_endpoint: String,
+	/// A credential that may create namespaces and pools and mint tokens.
+	pub engine_token: String,
+	/// Where the Engine reaches Services.
+	pub services_url: String,
+	/// Where a VM downloads a built release: `<artifact_url_base>/<digest>`.
+	pub artifact_url_base: String,
+	pub stateless: Arc<dyn StatelessHttp>,
+}
+
+/// One HTTP request for a stateless VM.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StatelessRequest {
+	pub method: String,
+	/// The path and query, starting with `/`.
+	pub path: String,
+	pub headers: Vec<(String, String)>,
+	pub body: Vec<u8>,
+}
+
+pub struct StatelessResponse {
+	pub status: u16,
+	pub headers: Vec<(String, String)>,
+	/// The body in the order the app wrote it.
+	pub body: BoxStream<'static, Result<Vec<u8>>>,
+}
+
+/// Runs HTTP requests on stateless VMs. Services implements it with its
+/// stateless agentOS VMs, so this crate does not depend on Services.
+#[async_trait]
+pub trait StatelessHttp: Send + Sync + 'static {
+	/// Sends `request` to the VM for `spec`, booting it when there is none.
+	/// `spec` is `{ config, command, args, env, port }` with `config` in the
+	/// `agentOS` actor's config shape.
+	async fn fetch(
+		&self,
+		spec: &serde_json::Value,
+		request: StatelessRequest,
+	) -> Result<StatelessResponse>;
+}
+
+/// What the actors and routes of this process share. Set once, by
+/// `dynamic_apps_router`.
+#[allow(dead_code)]
+pub(crate) struct Shared {
+	pub(crate) config: DynamicAppsConfig,
+	pub(crate) client: Client,
+	pub(crate) engine: Arc<dyn Engine>,
+}
+
+static SHARED: OnceLock<Arc<Shared>> = OnceLock::new();
+
+#[allow(dead_code)]
+pub(crate) fn shared() -> Result<Arc<Shared>> {
+	SHARED.get().cloned().ok_or_else(|| {
+		anyhow::anyhow!(
+			"Dynamic Apps is not configured: build dynamic_apps_router before serving actors"
+		)
+	})
+}
+
+/// Sends one batch of a stateless VM's output to the logs of the app its
+/// `app` label names. `batch` is an agentOS `LogBatch` as JSON.
+pub async fn append_logs(client: &Client, batch: serde_json::Value) -> Result<()> {
+	let Some(app_id) = batch["labels"]["app"].as_str() else {
+		anyhow::bail!("the log batch has no app label");
+	};
+	client
+		.get_or_create(LOGS_ACTOR, vec![app_id.to_owned()], Default::default())?
+		.action("append", vec![batch])
+		.await?;
+	Ok(())
+}
+
+/// Adds the Dynamic Apps actors to a service registry.
+pub fn register(_registry: &mut Registry) {}
+
+/// Returns the Dynamic Apps routes, to be nested at `/dynamic-apps/v1`. The
+/// first call also gives this process's Dynamic Apps actors their config.
+pub fn dynamic_apps_router(client: Client, config: DynamicAppsConfig) -> Router {
+	let engine = Arc::new(EngineClient::new(
+		config.engine_endpoint.clone(),
+		config.engine_token.clone(),
+	));
+	let _ = SHARED.set(Arc::new(Shared {
+		config,
+		client,
+		engine,
+	}));
+	Router::new()
+}
