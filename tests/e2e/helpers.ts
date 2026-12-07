@@ -377,6 +377,31 @@ export async function poolNodes(namespace: string): Promise<any[]> {
 	return body.nodes ?? [];
 }
 
+/** The keys of the `agentOS` actors that are the VMs of the app's nodes. */
+export async function nodeVms(appId: string): Promise<string[]> {
+	const keys: string[] = [];
+	let cursor: string | undefined;
+	do {
+		const query = new URLSearchParams({
+			namespace: "default",
+			name: "agentOS",
+		});
+		if (cursor) query.set("cursor", cursor);
+		const { body } = await engine(`/actors?${query}`);
+		for (const actor of body.actors ?? []) {
+			const key = String(actor.key ?? "");
+			if (
+				key.startsWith(`dynamic-apps/${appId}/`) &&
+				actor.destroy_ts == null
+			) {
+				keys.push(key);
+			}
+		}
+		cursor = body.pagination?.cursor ?? undefined;
+	} while (cursor);
+	return keys;
+}
+
 /** The app's status, with plain numbers. */
 export async function appStatus(app: Loose): Promise<any> {
 	return plain(await app.status());

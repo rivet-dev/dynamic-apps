@@ -19,6 +19,9 @@ pub(crate) struct StubEngine {
 	pub(crate) tokens: Mutex<Vec<TokenRequest>>,
 	/// The keys the Engine lists as connected nodes.
 	pub(crate) connected: Mutex<Vec<String>>,
+	/// How many more times the Engine refuses to delete a namespace, as it
+	/// does while a node of it is connected.
+	pub(crate) delete_refusals: Mutex<u32>,
 }
 
 impl StubEngine {
@@ -88,6 +91,11 @@ impl Engine for StubEngine {
 
 	async fn delete_namespace(&self, namespace: &str) -> Result<()> {
 		self.called(format!("delete_namespace {namespace}"));
+		let mut refusals = self.delete_refusals.lock().unwrap();
+		if *refusals > 0 {
+			*refusals -= 1;
+			return Err(anyhow!("the namespace has connected nodes"));
+		}
 		Ok(())
 	}
 }
@@ -752,6 +760,49 @@ async fn delete_removes_the_releases_and_the_namespace() {
 	);
 	assert_eq!(
 		error_code(&harness.app().get().unwrap_err()),
+		"user.app_not_found"
+	);
+}
+
+#[tokio::test]
+async fn a_delete_that_failed_is_finished_by_calling_it_again() {
+	let harness = Harness::new();
+	harness.app().create(ConfigInput::default()).await.unwrap();
+	let id = harness.deploy("a", true).await;
+
+	*harness.engine.delete_refusals.lock().unwrap() = 1;
+	assert!(harness.app().delete().await.is_err());
+	// The app is neither there nor gone, and only `delete` takes it further.
+	assert!(harness.state().deleting);
+	for error in [
+		harness.app().get().unwrap_err(),
+		harness.app().resolve().unwrap_err(),
+		harness.app().status().await.unwrap_err(),
+		harness
+			.app()
+			.update(ConfigInput::default())
+			.await
+			.unwrap_err(),
+		harness.app().activate(&id).await.unwrap_err(),
+		harness.app().deploy(source("b")).await.unwrap_err(),
+	] {
+		assert_eq!(error_code(&error), "user.app_deleting");
+	}
+	let error = harness
+		.app()
+		.create(ConfigInput::default())
+		.await
+		.unwrap_err();
+	assert_eq!(error_code(&error), "user.app_exists");
+
+	harness.app().delete().await.unwrap();
+	assert_eq!(
+		harness.engine.calls().last().unwrap(),
+		"delete_namespace dynamic-app-acme"
+	);
+	assert_eq!(harness.state(), AppState::default());
+	assert_eq!(
+		error_code(&harness.app().delete().await.unwrap_err()),
 		"user.app_not_found"
 	);
 }

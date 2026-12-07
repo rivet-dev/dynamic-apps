@@ -80,16 +80,17 @@ impl Fixture {
 
 	/// The Engine asks for `desired` nodes.
 	fn ask(&self, desired: u32, drain: &[&str]) {
-		self.harness
-			.app()
-			.set_desired_nodes(SetDesiredNodes {
-				key: self.harness.state().desired_nodes_key,
-				namespace: "dynamic-app-acme".to_owned(),
-				pool: "default".to_owned(),
-				desired_nodes: desired,
-				drain: drain.iter().map(|id| (*id).to_owned()).collect(),
-			})
-			.unwrap();
+		self.try_ask(desired, drain).unwrap();
+	}
+
+	fn try_ask(&self, desired: u32, drain: &[&str]) -> Result<()> {
+		self.harness.app().set_desired_nodes(SetDesiredNodes {
+			key: self.harness.state().desired_nodes_key,
+			namespace: "dynamic-app-acme".to_owned(),
+			pool: "default".to_owned(),
+			desired_nodes: desired,
+			drain: drain.iter().map(|id| (*id).to_owned()).collect(),
+		})
 	}
 
 	async fn step(&self) -> Option<i64> {
@@ -607,4 +608,43 @@ async fn a_raised_generation_boots_the_new_nodes_before_draining_the_old() {
 	fixture.step().await;
 	assert!(fixture.ids(NodeState::Booting).is_empty());
 	assert_eq!(fixture.ids(NodeState::Draining).len(), 2);
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_app_being_deleted_boots_no_node_when_the_engine_asks_again() {
+	let fixture = Fixture::new(scaling(1, 8)).await;
+	let mut ready = fixture.ready(2).await;
+	ready.sort();
+	// The Engine deletes no namespace that has a connected node. Here the
+	// nodes never leave while the first delete tries.
+	*fixture.harness.engine.delete_refusals.lock().unwrap() = u32::MAX;
+	let asks = async {
+		// The nodes' actors were awake, so the Engine asks for the nodes
+		// again as soon as their VMs are gone.
+		tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+		let mut destroyed = fixture.destroyed();
+		destroyed.sort();
+		assert_eq!(destroyed, ready);
+		let error = fixture.try_ask(2, &[]).unwrap_err();
+		assert_eq!(error_code(&error), "user.app_deleting");
+		assert_eq!(fixture.step().await, None);
+	};
+	let app = fixture.harness.app();
+	let (deleted, ()) = tokio::join!(app.delete(), asks);
+	assert!(deleted.is_err());
+	// Nothing booted, not even the node that minNodes holds.
+	assert_eq!(fixture.spawned().len(), 2);
+
+	// The delete that failed is called again once the nodes have left.
+	fixture.advance(60_000);
+	assert_eq!(fixture.step().await, None);
+	*fixture.harness.engine.delete_refusals.lock().unwrap() = 0;
+	fixture.harness.app().delete().await.unwrap();
+	assert_eq!(fixture.spawned().len(), 2);
+	assert_eq!(fixture.destroyed().len(), 4);
+	assert!(fixture.nodes().is_empty());
+	assert_eq!(
+		error_code(&fixture.harness.app().get().unwrap_err()),
+		"user.app_not_found"
+	);
 }

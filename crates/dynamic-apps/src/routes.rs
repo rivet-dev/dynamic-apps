@@ -79,9 +79,9 @@ fn apps_error(error: anyhow::Error) -> AppsError {
 	let text = format!("{error:#}");
 	match remote_code(&error) {
 		Some((group, code)) => match (group.as_str(), code.as_str()) {
-			("user", "app_not_found" | "no_active_release") | ("actor", "not_found") => {
-				AppsError::NotFound
-			}
+			// An app that is being deleted is gone for a request to it.
+			("user", "app_not_found" | "app_deleting" | "no_active_release")
+			| ("actor", "not_found") => AppsError::NotFound,
 			("user", "forbidden" | "invalid_pool") | ("auth", _) => AppsError::Refused,
 			(_, "forbidden" | "unauthorized") => AppsError::Refused,
 			_ => AppsError::Failed(error),

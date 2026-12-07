@@ -9,6 +9,7 @@ use std::time::Duration;
 
 use anyhow::{anyhow, Context, Result};
 use async_trait::async_trait;
+use futures_util::future::join_all;
 use rivetkit::{action, Action, Actor, ActorKeySegment, Ctx, Handles};
 use rivetkit_client::{Client, GetOptions};
 use serde::{Deserialize, Serialize};
@@ -226,6 +227,10 @@ pub struct AppState {
 	pub renewed_ms: i64,
 	/// When the next step is scheduled.
 	pub tick_at_ms: Option<i64>,
+	/// Set when `delete` starts. From then on no node is booted and every
+	/// action but `delete` is refused.
+	#[serde(default)]
+	pub deleting: bool,
 }
 
 impl AppState {
@@ -552,13 +557,26 @@ impl App<'_> {
 		out.expect("the store runs the change once")
 	}
 
-	/// The state of an app that `create` made.
-	pub(crate) fn created(&self) -> Result<AppState> {
+	/// The state of an app that `create` made, whether or not `delete` has
+	/// started on it.
+	fn existing(&self) -> Result<AppState> {
 		let state = self.store.get();
 		if state.created_at_ms.is_none() {
 			return Err(user_error(
 				"app_not_found",
 				format!("app {} does not exist", self.app_id),
+			));
+		}
+		Ok(state)
+	}
+
+	/// The state of an app that `create` made and that is not being deleted.
+	pub(crate) fn created(&self) -> Result<AppState> {
+		let state = self.existing()?;
+		if state.deleting {
+			return Err(user_error(
+				"app_deleting",
+				format!("app {} is being deleted", self.app_id),
 			));
 		}
 		Ok(state)
@@ -677,14 +695,24 @@ impl App<'_> {
 	}
 
 	/// Stops the app's nodes and removes everything Dynamic Apps keeps for
-	/// it. The actor destroys itself afterwards.
+	/// it. The actor destroys itself afterwards. A delete that failed part
+	/// way is finished by calling it again.
 	pub(crate) async fn delete(&self) -> Result<()> {
 		let _change = self.change.lock().await;
-		let state = self.created()?;
-		for node in &state.nodes {
+		self.existing()?;
+		// The actors of a node that goes are awake, so the Engine asks for the
+		// node again at once. From here on that boots nothing.
+		self.change_state(|state| state.deleting = true);
+		// A step that is booting a node ends first, so that its VM is in the
+		// state. A later step does nothing.
+		drop(self.stepping.lock().await);
+		// The nodes stay in the state until the namespace is gone, so a
+		// second call destroys again a VM that the first one left.
+		let state = self.store.get();
+		join_all(state.nodes.iter().map(|node| async move {
 			vms::destroy(self.deps.vms.as_ref(), &vm_key(self.app_id, &node.id)).await;
-		}
-		self.change_state(|state| state.nodes.clear());
+		}))
+		.await;
 		for record in &state.releases {
 			self.deps.releases.destroy(self.app_id, &record.id).await;
 		}

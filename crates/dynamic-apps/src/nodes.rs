@@ -225,7 +225,8 @@ impl AppState {
 	/// what that takes.
 	fn plan(&mut self, now: i64) -> Work {
 		let mut work = Work::default();
-		if self.created_at_ms.is_none() {
+		// `delete` destroys the nodes of an app that is being deleted.
+		if self.created_at_ms.is_none() || self.deleting {
 			return work;
 		}
 		let known: Vec<&str> = self
@@ -443,7 +444,7 @@ fn checks_passed(waited: i64) -> u8 {
 
 impl App<'_> {
 	/// The Engine says how many nodes the app's pool needs. The next step
-	/// acts on it.
+	/// acts on it. An app that is being deleted refuses, and boots nothing.
 	pub(crate) fn set_desired_nodes(&self, input: SetDesiredNodes) -> Result<()> {
 		let state = self.created()?;
 		if !same_bytes(input.key.as_bytes(), state.desired_nodes_key.as_bytes()) {
@@ -471,7 +472,11 @@ impl App<'_> {
 	/// the app has a node that needs one.
 	pub(crate) async fn step(&self) -> Option<i64> {
 		let _step = self.stepping.lock().await;
-		if self.store.get().asked.is_some() {
+		let state = self.store.get();
+		if state.deleting {
+			return None;
+		}
+		if state.asked.is_some() {
 			// What is recorded as running may be gone, and then counting it
 			// would boot too few. Look at every VM first.
 			let now = self.now();

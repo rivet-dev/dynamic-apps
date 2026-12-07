@@ -1,9 +1,12 @@
+import { setTimeout as sleep } from "node:timers/promises";
 import { expect, test } from "vitest";
 import {
 	appClient,
+	appStatus,
 	cleanUp,
 	createApp,
 	engine,
+	nodeVms,
 	plain,
 	services,
 	stack,
@@ -206,4 +209,101 @@ test("delete removes the namespace", async () => {
 	await expect(apps.getOrCreate([id]).create({})).rejects.toMatchObject({
 		code: "app_id_taken",
 	});
+});
+
+test("delete removes an app whose actors are awake on several nodes", async () => {
+	// A node holds four actors, so ten need three nodes.
+	const { id, app, namespace } = await createApp({
+		scaling: { maxActorsPerNode: 4 },
+	});
+	let deleted = false;
+	try {
+		const client = appClient(namespace);
+		const keys = Array.from({ length: 10 }, (_, index) => `k${index}`);
+		for (const key of keys) {
+			// A call that reaches a node as it fills is refused and made again.
+			await waitFor(
+				`actor ${key} to answer`,
+				60_000,
+				() => client.counter.getOrCreate([key]).increment(),
+				500,
+			);
+		}
+		// An actor sleeps after ten idle seconds. Calling it keeps it awake.
+		const nodes = await waitFor(
+			"ten awake actors on three ready nodes",
+			120_000,
+			async () => {
+				const infos = await Promise.all(
+					keys.map((key) => client.counter.get([key]).info()),
+				);
+				const nodes = new Set(infos.map((info) => info.node));
+				const status = await appStatus(app);
+				const ready = status.nodes.filter(
+					(node: any) => node.state === "ready",
+				);
+				return (
+					nodes.size >= 3 && ready.length >= 3 && status.actors === 10 && nodes
+				);
+			},
+			1000,
+		);
+		expect((await nodeVms(id)).length).toBeGreaterThanOrEqual(nodes.size);
+
+		// The Engine asks for the nodes again the moment they go, because
+		// their actors were awake. When it does depends on its timing, so the
+		// test sends the same request all through the delete.
+		const { body } = await engine(`/pools/default?namespace=${namespace}`);
+		const ask = async () => {
+			const response = await fetch(body.pool.desired_nodes.url, {
+				method: "POST",
+				headers: { "Content-Type": "application/json" },
+				body: JSON.stringify({
+					namespace,
+					pool: "default",
+					desired_nodes: nodes.size,
+					drain: [],
+				}),
+			});
+			return response.status;
+		};
+		const answers: number[] = [];
+		let asking = true;
+		const asks = (async () => {
+			while (asking) {
+				answers.push(await ask());
+				await sleep(50);
+			}
+		})();
+
+		// The app boots no node for those requests, so the namespace can be
+		// removed.
+		const started = Date.now();
+		try {
+			await app.delete();
+		} finally {
+			asking = false;
+			await asks;
+		}
+		deleted = true;
+		expect(Date.now() - started).toBeLessThan(15_000);
+		// Requests arrived while the delete ran, and the app takes none now.
+		expect(answers.length).toBeGreaterThan(1);
+		expect(await ask()).not.toBe(200);
+
+		// No VM is left, and none comes back.
+		await waitFor(
+			"the VMs of the app's nodes to be gone",
+			30_000,
+			async () => (await nodeVms(id)).length === 0,
+		);
+		await sleep(3000);
+		expect(await nodeVms(id)).toEqual([]);
+		// The app and its namespace are gone.
+		await expect(apps.get([id]).get()).rejects.toThrow();
+		const pool = await engine(`/pools/default?namespace=${namespace}`);
+		expect(pool.status).not.toBe(200);
+	} finally {
+		if (!deleted) await cleanUp(() => app.delete());
+	}
 });
