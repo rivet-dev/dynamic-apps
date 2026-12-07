@@ -157,10 +157,18 @@ impl Routes {
 		let now = (self.now_ms)();
 		if let Some((at, resolved)) = self.resolved.lock().expect("resolve cache lock").get(&key) {
 			if now - at < RESOLVE_CACHE_MS {
+				tracing::debug!(step = "fetch.resolved", app_id, cached = true, "cold path");
 				return Ok(resolved.clone());
 			}
 		}
 		let resolved = self.apps.resolve(app_id, token).await?;
+		tracing::debug!(
+			step = "fetch.resolved",
+			app_id,
+			cached = false,
+			elapsed_ms = (self.now_ms)() - now,
+			"cold path"
+		);
 		let mut cache = self.resolved.lock().expect("resolve cache lock");
 		cache.retain(|_, (at, _)| now - *at < RESOLVE_CACHE_MS);
 		cache.insert(key, (now, resolved.clone()));
@@ -284,6 +292,8 @@ async fn fetch(
 	request: Request,
 ) -> Response {
 	let app_id = params.first().map(String::as_str).unwrap_or_default();
+	let started = std::time::Instant::now();
+	tracing::debug!(step = "fetch.route_in", app_id, method = %request.method(), "cold path");
 	let Some(token) = bearer(request.headers()).map(str::to_owned) else {
 		return refuse(
 			StatusCode::UNAUTHORIZED,
@@ -382,9 +392,26 @@ async fn fetch(
 			);
 		}
 	};
-	let mut out = Response::new(Body::from_stream(
-		response.body.map(|chunk| chunk.map(Bytes::from)),
-	));
+	tracing::debug!(
+		step = "fetch.route_out",
+		app_id,
+		status = response.status,
+		elapsed_ms = started.elapsed().as_millis() as u64,
+		"cold path"
+	);
+	// Only a debug build of the log names the first body chunk.
+	let mut first_byte = tracing::enabled!(tracing::Level::DEBUG).then(|| app_id.to_owned());
+	let mut out = Response::new(Body::from_stream(response.body.map(move |chunk| {
+		if let Some(app_id) = first_byte.take() {
+			tracing::debug!(
+				step = "fetch.first_byte",
+				app_id,
+				elapsed_ms = started.elapsed().as_millis() as u64,
+				"cold path"
+			);
+		}
+		chunk.map(Bytes::from)
+	})));
 	*out.status_mut() = StatusCode::from_u16(response.status).unwrap_or(StatusCode::BAD_GATEWAY);
 	for (name, value) in response.headers {
 		let (Ok(name), Ok(value)) = (
@@ -428,6 +455,14 @@ async fn desired_nodes(
 	if validate_app_id(&app_id).is_err() {
 		return refuse(StatusCode::NOT_FOUND, "app_not_found", "no such app");
 	}
+	let started = std::time::Instant::now();
+	tracing::debug!(
+		step = "desired_nodes.route_in",
+		app_id,
+		desired_nodes = body.desired_nodes,
+		drain = body.drain.len(),
+		"cold path"
+	);
 	let input = SetDesiredNodes {
 		key: query.key,
 		namespace: body.namespace,
@@ -435,7 +470,7 @@ async fn desired_nodes(
 		desired_nodes: body.desired_nodes,
 		drain: body.drain,
 	};
-	match routes.apps.set_desired_nodes(&app_id, input).await {
+	let response = match routes.apps.set_desired_nodes(&app_id, input).await {
 		Ok(()) => StatusCode::OK.into_response(),
 		Err(AppsError::Refused) => refuse(StatusCode::FORBIDDEN, "forbidden", "the key is wrong"),
 		Err(AppsError::NotFound) => refuse(StatusCode::NOT_FOUND, "app_not_found", "no such app"),
@@ -447,7 +482,15 @@ async fn desired_nodes(
 				"the app could not be reached",
 			)
 		}
-	}
+	};
+	tracing::debug!(
+		step = "desired_nodes.route_out",
+		app_id,
+		status = response.status().as_u16(),
+		elapsed_ms = started.elapsed().as_millis() as u64,
+		"cold path"
+	);
+	response
 }
 
 #[cfg(test)]

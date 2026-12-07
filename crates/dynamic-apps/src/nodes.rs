@@ -459,12 +459,19 @@ impl App<'_> {
 				),
 			));
 		}
+		let desired_nodes = input.desired_nodes;
 		self.change_state(|state| {
 			state.asked = Some(Asked {
 				desired_nodes: input.desired_nodes,
 				drain: input.drain,
 			});
 		});
+		tracing::debug!(
+			step = "app.set_desired_nodes",
+			app_id = self.app_id,
+			desired_nodes,
+			"cold path"
+		);
 		Ok(())
 	}
 
@@ -476,6 +483,8 @@ impl App<'_> {
 		if state.deleting {
 			return None;
 		}
+		let started = self.now();
+		tracing::debug!(step = "app.step_start", app_id = self.app_id, "cold path");
 		if state.asked.is_some() {
 			// What is recorded as running may be gone, and then counting it
 			// would boot too few. Look at every VM first.
@@ -506,6 +515,12 @@ impl App<'_> {
 			self.work(work).await;
 		}
 		let now = self.now();
+		tracing::debug!(
+			step = "app.step_end",
+			app_id = self.app_id,
+			elapsed_ms = now - started,
+			"cold path"
+		);
 		self.store.get().next_step_ms(now)
 	}
 
@@ -540,6 +555,19 @@ impl App<'_> {
 						.collect();
 					let now = self.now();
 					let given_up = self.change_state(|state| state.checked(&connected, now));
+					if tracing::enabled!(tracing::Level::DEBUG) {
+						for node in &self.store.get().nodes {
+							if node.ready_ms == Some(now) {
+								tracing::debug!(
+									step = "node.ready",
+									app_id = self.app_id,
+									node_id = node.id,
+									elapsed_ms = now - node.spawned_ms.unwrap_or(now),
+									"cold path"
+								);
+							}
+						}
+					}
 					join_all(given_up.iter().map(|id| self.destroy_vm(id))).await;
 				}
 				// The same check runs again at the next step.
@@ -596,6 +624,7 @@ impl App<'_> {
 			bail!("release {} is not built", node.release);
 		};
 		let namespace = self.namespace();
+		let started = self.now();
 		let token = self
 			.deps
 			.engine
@@ -606,6 +635,13 @@ impl App<'_> {
 			})
 			.await
 			.context("mint the node's token")?;
+		tracing::debug!(
+			step = "node.token_minted",
+			app_id = self.app_id,
+			node_id = node.id,
+			elapsed_ms = self.now() - started,
+			"cold path"
+		);
 
 		let mut environment = state.config.env.clone();
 		for (name, value) in [
@@ -658,7 +694,16 @@ impl App<'_> {
 		if lease["processes"].as_u64().unwrap_or(0) > 0 {
 			bail!("the VM already runs a process from a boot that was cut short");
 		}
-		self.deps
+		// The VM is up with the release's package mounted in it.
+		tracing::debug!(
+			step = "node.vm_ready",
+			app_id = self.app_id,
+			node_id = node.id,
+			elapsed_ms = self.now() - started,
+			"cold path"
+		);
+		let pid = self
+			.deps
 			.vms
 			.call(
 				&key,
@@ -670,7 +715,15 @@ impl App<'_> {
 				}),
 			)
 			.await
-			.context("spawn the app")
+			.context("spawn the app")?;
+		tracing::debug!(
+			step = "node.process_spawned",
+			app_id = self.app_id,
+			node_id = node.id,
+			elapsed_ms = self.now() - started,
+			"cold path"
+		);
+		Ok(pid)
 	}
 
 	async fn signal(&self, node: &Node) {
