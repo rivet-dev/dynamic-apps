@@ -4,10 +4,12 @@
 //! routes in front of them. Services registers the actors and mounts the
 //! router, the way it does for `rivet-durable-streams`.
 
+mod app;
 mod engine;
 mod error;
 mod logs;
 mod names;
+mod nodes;
 mod release;
 mod sql;
 mod vms;
@@ -21,19 +23,24 @@ use futures_util::stream::BoxStream;
 use rivetkit::{ActorConfig, Registry};
 use rivetkit_client::Client;
 
+pub use app::{
+	ActorToken, AppActor, AppConfig, AppState, AppView, ConfigInput, Network, ReleaseView,
+	Resolved, Scaling, StatusView, VmConfig, MAX_RELEASES,
+};
 pub use engine::{
 	DesiredNodesConfig, Engine, EngineClient, EngineError, Grant, GrantTarget, Pool, PoolConfig,
 	PoolNode, PoolStats, TokenRequest,
 };
 pub use logs::{LogBatch, LogEntry, LogRow, LogsActor};
 pub use names::{namespace, validate_app_id, APP_ACTOR, LOGS_ACTOR, POOL, RELEASE_ACTOR};
+pub use nodes::{Node, NodeState};
 pub use release::{FileContent, Release, ReleaseActor, SourceFiles};
 
 const MESSAGE_BYTES: u32 = 1024 * 1024;
 const SOURCE_MESSAGE_BYTES: u32 = 8 * 1024 * 1024;
 
 /// The names of the actors `register` adds.
-pub const ACTOR_NAMES: &[&str] = &[LOGS_ACTOR, RELEASE_ACTOR];
+pub const ACTOR_NAMES: &[&str] = &[APP_ACTOR, LOGS_ACTOR, RELEASE_ACTOR];
 
 #[derive(Clone)]
 pub struct DynamicAppsConfig {
@@ -81,16 +88,15 @@ pub trait StatelessHttp: Send + Sync + 'static {
 
 /// What the actors and routes of this process share. Set once, by
 /// `dynamic_apps_router`.
-#[allow(dead_code)]
 pub(crate) struct Shared {
 	pub(crate) config: DynamicAppsConfig,
+	#[allow(dead_code)]
 	pub(crate) client: Client,
 	pub(crate) engine: Arc<dyn Engine>,
 }
 
 static SHARED: OnceLock<Arc<Shared>> = OnceLock::new();
 
-#[allow(dead_code)]
 pub(crate) fn shared() -> Result<Arc<Shared>> {
 	SHARED.get().cloned().ok_or_else(|| {
 		anyhow::anyhow!(
@@ -114,6 +120,15 @@ pub async fn append_logs(client: &Client, batch: serde_json::Value) -> Result<()
 
 /// Adds the Dynamic Apps actors to a service registry.
 pub fn register(registry: &mut Registry) {
+	registry.register_actor_with::<AppActor>(
+		APP_ACTOR,
+		ActorConfig {
+			has_state: true,
+			// `deploy` carries the app's source.
+			max_incoming_message_size: SOURCE_MESSAGE_BYTES,
+			..ActorConfig::default()
+		},
+	);
 	registry.register_actor_with::<ReleaseActor>(
 		RELEASE_ACTOR,
 		ActorConfig {

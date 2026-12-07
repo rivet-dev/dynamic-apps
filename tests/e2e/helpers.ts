@@ -164,3 +164,220 @@ export function vmWithRelease(
 	});
 	return { vm, root: `/opt/agentos/pkgs/dynamic-app/${id}` };
 }
+
+/** 64-bit numbers arrive as `bigint`. None of the ones compared here passes 2^53. */
+export function plain<T = any>(value: unknown): T {
+	if (typeof value === "bigint") return Number(value) as T;
+	if (Array.isArray(value)) return value.map((item) => plain(item)) as T;
+	if (value !== null && typeof value === "object") {
+		return Object.fromEntries(
+			Object.entries(value).map(([key, item]) => [key, plain(item)]),
+		) as T;
+	}
+	return value as T;
+}
+
+/**
+ * The app the tests deploy: one actor with state, an event and a sleep hook,
+ * and an HTTP server. Written as a person writes a RivetKit app.
+ */
+export function testApp(version = "v1"): Source {
+	return {
+		"package.json": JSON.stringify({
+			name: "e2e-app",
+			private: true,
+			type: "module",
+			dependencies: { rivetkit: "3.1.2" },
+		}),
+		"src/index.ts": `import { randomUUID } from "node:crypto";
+import { createServer } from "node:http";
+import { actor, setup } from "rivetkit";
+import { createClient } from "rivetkit/client";
+
+const VERSION = "__VERSION__";
+// One per process, so a test can tell two VMs apart.
+const VM = randomUUID();
+
+if (VERSION === "stubborn") {
+	// Stays up whatever asks it to stop.
+	process.on("SIGTERM", () => console.log("ignoring SIGTERM"));
+	process.exit = (() => {}) as never;
+} else if (process.env.RIVET_RUN_ENVOY === "0") {
+	// The VM that serves HTTP says when it is asked to stop, and leaves a
+	// moment later so the line is out before it goes.
+	process.on("SIGTERM", () => {
+		console.log("the http vm got SIGTERM");
+		setTimeout(() => process.exit(0), 200);
+	});
+}
+
+const counter = actor({
+	state: { count: 0, slept: 0 },
+	options: { sleepTimeout: 10_000 },
+	onSleep: (c) => {
+		c.state.slept += 1;
+		console.log("sleep hook ran for " + JSON.stringify(c.key));
+	},
+	actions: {
+		increment: (c, by: number = 1): number => {
+			c.state.count += by;
+			c.broadcast("count", c.state.count);
+			return c.state.count;
+		},
+		info: (c) => ({
+			count: c.state.count,
+			slept: c.state.slept,
+			version: VERSION,
+			node: process.env.RIVET_ENVOY_KEY,
+		}),
+	},
+});
+
+export const registry = setup({ use: { counter } });
+registry.start();
+
+const client = createClient<typeof registry>();
+
+createServer(async (request, response) => {
+	try {
+		const url = new URL(request.url ?? "/", "http://app");
+		if (url.pathname === "/sse") {
+			response.writeHead(200, { "content-type": "text/event-stream" });
+			let sent = 0;
+			const timer = setInterval(() => {
+				response.write("data: " + sent + "\\n\\n");
+				sent += 1;
+				if (sent === 5) {
+					clearInterval(timer);
+					response.end();
+				}
+			}, 400);
+			return;
+		}
+		if (url.pathname === "/count") {
+			const key = url.searchParams.get("key") ?? "http";
+			const counter = url.searchParams.has("existing")
+				? client.counter.get([key])
+				: client.counter.getOrCreate([key]);
+			const count = await counter.increment(1);
+			response.setHeader("content-type", "application/json");
+			response.end(JSON.stringify({ count }));
+			return;
+		}
+		if (url.pathname === "/echo") {
+			const chunks: Buffer[] = [];
+			for await (const chunk of request) chunks.push(chunk);
+			response.statusCode = 201;
+			response.setHeader("content-type", "application/json");
+			response.setHeader("x-app-version", VERSION);
+			response.end(
+				JSON.stringify({
+					method: request.method,
+					url: request.url,
+					headers: request.headers,
+					body: Buffer.concat(chunks).toString(),
+					env: process.env.LOG_LEVEL ?? null,
+				}),
+			);
+			return;
+		}
+		if (url.pathname === "/vm") {
+			response.end(JSON.stringify({ vm: VM, version: VERSION }));
+			return;
+		}
+		response.end("hello from " + VERSION);
+	} catch (error) {
+		response.statusCode = 500;
+		response.end(String(error));
+	}
+}).listen(Number(process.env.PORT));
+`.replace("__VERSION__", version),
+	};
+}
+
+/** The app whose release actors hold the test app, built once for a run. */
+export const SEED_APP = "e2e-seed";
+
+/**
+ * Builds the test app once for the whole run and returns its release id.
+ * Tests take the release by promotion, which needs no build.
+ */
+export function seed(version = "v1"): Promise<string> {
+	return seedFiles(testApp(version));
+}
+
+/** Builds these files once for the whole run and returns their release id. */
+export async function seedFiles(files: Source): Promise<string> {
+	const id = releaseId(files);
+	const actor = services["dynamicApps.release"].getOrCreate([SEED_APP, id]);
+	const deadline = Date.now() + 480_000;
+	let asked = false;
+	for (;;) {
+		const release = await actor.get();
+		if (release.status === "built") return id;
+		if (release.status === "queued") await actor.build({ files });
+		if (release.status === "failed") {
+			// One more try: a build fails when the machine is too busy to
+			// boot its VM in time.
+			if (asked) {
+				throw new Error(`the test app did not build: ${release.message}`);
+			}
+			asked = true;
+			await actor.build({ files });
+		}
+		if (Date.now() > deadline) throw new Error("the test app did not build");
+		await new Promise((resolve) => setTimeout(resolve, 1000));
+	}
+}
+
+export interface TestApp {
+	id: string;
+	/** The app's `dynamicApps.app` actor. */
+	app: Loose;
+	namespace: string;
+	/** The id of the release that serves. */
+	release: string;
+}
+
+/** Makes an app whose active release is the test app. */
+export async function createApp(
+	config: Record<string, unknown> = {},
+	version = "v1",
+): Promise<TestApp> {
+	const id = unique("e2e");
+	const app = services["dynamicApps.app"].getOrCreate([id]);
+	await app.create(config);
+	const release = await seed(version);
+	const deployed = await app.deploy({ from: { app: SEED_APP, release } });
+	if (deployed.status !== "active") {
+		throw new Error(
+			`the release is not active: ${JSON.stringify(plain(deployed))}`,
+		);
+	}
+	return { id, app, namespace: `dynamic-app-${id}`, release };
+}
+
+/** Sends an HTTP request to the app through Services. */
+export function fetchApp(
+	id: string,
+	path: string,
+	init: RequestInit = {},
+): Promise<Response> {
+	const headers = new Headers(init.headers);
+	headers.set("Authorization", `Bearer ${stack.token}`);
+	return fetch(`${stack.servicesUrl}/dynamic-apps/v1/apps/${id}/fetch${path}`, {
+		...init,
+		headers,
+	});
+}
+
+/** The nodes the Engine lists for the app's pool. */
+export async function poolNodes(namespace: string): Promise<any[]> {
+	const { body } = await engine(`/pools/default/nodes?namespace=${namespace}`);
+	return body.nodes ?? [];
+}
+
+/** The app's status, with plain numbers. */
+export async function appStatus(app: Loose): Promise<any> {
+	return plain(await app.status());
+}

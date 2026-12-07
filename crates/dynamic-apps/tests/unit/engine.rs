@@ -173,13 +173,15 @@ async fn the_pool_and_its_nodes_are_read_in_the_engines_shape() {
 		} else {
 			(
 				200,
-				json!({ "pool": {
-					"name": "default",
-					"slots_per_node": 32,
-					"headroom_slots": 8,
-					"desired_nodes": { "url": "http://x/y", "timeout_ms": 30000 },
+				json!({
+					"pool": {
+						"name": "default",
+						"slots_per_node": 32,
+						"headroom_slots": 8,
+						"desired_nodes": { "url": "http://x/y", "timeout_ms": 30000 },
+					},
 					"stats": { "nodes": 2, "actors": 40 },
-				} }),
+				}),
 			)
 		}
 	})

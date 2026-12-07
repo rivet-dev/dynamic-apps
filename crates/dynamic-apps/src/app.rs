@@ -1,0 +1,1274 @@
+//! `dynamicApps.app [appId]`: one app's config, releases and tokens. It
+//! creates the app's namespace and pool and decides which release serves.
+
+use std::collections::BTreeMap;
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::Arc;
+use std::time::Duration;
+
+use anyhow::{anyhow, Context, Result};
+use async_trait::async_trait;
+use rivetkit::{action, Action, Actor, ActorKeySegment, Ctx, Handles};
+use rivetkit_client::{Client, GetOptions};
+use serde::{Deserialize, Serialize};
+use serde_json::json;
+
+use crate::engine::{
+	is_engine_error, DesiredNodesConfig, Engine, Grant, GrantTarget, PoolConfig, TokenRequest,
+};
+use crate::error::user_error;
+use crate::names::{namespace, validate_app_id, LOGS_ACTOR, RELEASE_ACTOR};
+use crate::nodes::{vm_key, Node, NodeState};
+use crate::release::{
+	compute_release_id, source_bytes, validate_source, FileContent, Release, SourceFiles,
+};
+use crate::vms::{self, ClientVms, Vms};
+
+/// The releases an app keeps. One more drops the oldest that is not active.
+pub const MAX_RELEASES: usize = 20;
+/// How long an actor waits for a node before its requests fail.
+const NODE_WAIT_MS: u32 = 30_000;
+const DEFAULT_TOKEN_SECONDS: u64 = 900;
+const MAX_TOKEN_SECONDS: u64 = 86_400;
+const MAX_ENV_BYTES: usize = 32 * 1024;
+const MIN_MEMORY_MB: u32 = 64;
+const MAX_MEMORY_MB: u32 = 2048;
+const MAX_NODES: u32 = 100;
+const MAX_ACTORS_PER_NODE: u32 = 10_000;
+/// How often and how long `delete` waits for the app's nodes to leave.
+const DELETE_ATTEMPTS: u32 = 10;
+const DELETE_RETRY: Duration = Duration::from_secs(2);
+
+/// Whether an app's code may open connections out of its VM.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Network {
+	Allow,
+	Deny,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct VmConfig {
+	/// The JavaScript heap of each of the app's VMs.
+	pub memory_mb: u32,
+	pub network: Network,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Scaling {
+	pub min_nodes: u32,
+	pub max_nodes: u32,
+	pub max_actors_per_node: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AppConfig {
+	/// Plain values every process of the app gets. Not for secrets.
+	pub env: BTreeMap<String, String>,
+	pub vm: VmConfig,
+	pub scaling: Scaling,
+}
+
+impl Default for AppConfig {
+	fn default() -> Self {
+		Self {
+			env: BTreeMap::new(),
+			vm: VmConfig {
+				memory_mb: 128,
+				network: Network::Deny,
+			},
+			scaling: Scaling {
+				min_nodes: 0,
+				max_nodes: 8,
+				max_actors_per_node: 32,
+			},
+		}
+	}
+}
+
+/// Any part of a config. What is left out keeps its value. `env` is replaced
+/// whole.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ConfigInput {
+	#[serde(default)]
+	pub env: Option<BTreeMap<String, String>>,
+	#[serde(default)]
+	pub vm: Option<VmInput>,
+	#[serde(default)]
+	pub scaling: Option<ScalingInput>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct VmInput {
+	#[serde(default)]
+	pub memory_mb: Option<u32>,
+	#[serde(default)]
+	pub network: Option<Network>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ScalingInput {
+	#[serde(default)]
+	pub min_nodes: Option<u32>,
+	#[serde(default)]
+	pub max_nodes: Option<u32>,
+	#[serde(default)]
+	pub max_actors_per_node: Option<u32>,
+}
+
+impl AppConfig {
+	/// This config with `input` laid over it, checked.
+	fn merged(&self, input: ConfigInput) -> Result<Self> {
+		let mut config = self.clone();
+		if let Some(env) = input.env {
+			config.env = env;
+		}
+		let vm = input.vm.unwrap_or_default();
+		config.vm.memory_mb = vm.memory_mb.unwrap_or(config.vm.memory_mb);
+		config.vm.network = vm.network.unwrap_or(config.vm.network);
+		let scaling = input.scaling.unwrap_or_default();
+		config.scaling.min_nodes = scaling.min_nodes.unwrap_or(config.scaling.min_nodes);
+		config.scaling.max_nodes = scaling.max_nodes.unwrap_or(config.scaling.max_nodes);
+		config.scaling.max_actors_per_node = scaling
+			.max_actors_per_node
+			.unwrap_or(config.scaling.max_actors_per_node);
+		config.validate()?;
+		Ok(config)
+	}
+
+	fn validate(&self) -> Result<()> {
+		let mut env_bytes = 0;
+		for (key, value) in &self.env {
+			// These names carry what Dynamic Apps and RivetKit tell the app.
+			if key.starts_with("RIVET") || key == "PORT" || key == "NODE_ENV" {
+				return Err(user_error(
+					"reserved_env_key",
+					format!("env key {key} is reserved"),
+				));
+			}
+			let named = key
+				.bytes()
+				.all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
+				&& key
+					.bytes()
+					.next()
+					.is_some_and(|byte| !byte.is_ascii_digit());
+			if !named || value.contains('\0') {
+				return Err(user_error(
+					"invalid_env",
+					format!("env key {key:?} must be letters, digits and '_', and its value must hold no NUL"),
+				));
+			}
+			env_bytes += key.len() + value.len();
+		}
+		if env_bytes > MAX_ENV_BYTES {
+			return Err(user_error(
+				"env_too_large",
+				format!("env is {env_bytes} bytes; the most is {MAX_ENV_BYTES}"),
+			));
+		}
+		let Scaling {
+			min_nodes,
+			max_nodes,
+			max_actors_per_node,
+		} = self.scaling;
+		let problem = if !(MIN_MEMORY_MB..=MAX_MEMORY_MB).contains(&self.vm.memory_mb) {
+			format!("vm.memoryMb must be {MIN_MEMORY_MB} to {MAX_MEMORY_MB}")
+		} else if !(1..=MAX_NODES).contains(&max_nodes) {
+			format!("scaling.maxNodes must be 1 to {MAX_NODES}")
+		} else if min_nodes > max_nodes {
+			"scaling.minNodes must not be more than scaling.maxNodes".to_owned()
+		} else if !(1..=MAX_ACTORS_PER_NODE).contains(&max_actors_per_node) {
+			format!("scaling.maxActorsPerNode must be 1 to {MAX_ACTORS_PER_NODE}")
+		} else {
+			return Ok(());
+		};
+		Err(user_error("invalid_config", problem))
+	}
+}
+
+/// One release an app knows, and how its build stands.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReleaseRecord {
+	pub id: String,
+	pub created_at_ms: i64,
+	pub release: Release,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AppState {
+	/// When `create` finished. Unset until then.
+	pub created_at_ms: Option<i64>,
+	pub config: AppConfig,
+	/// Oldest first.
+	pub releases: Vec<ReleaseRecord>,
+	pub active_release: Option<String>,
+	/// Rises when the app's nodes must be replaced: on `activate`, and when
+	/// what a node is started with changes.
+	pub generation: u64,
+	/// The secret in the pool's desired nodes URL.
+	pub desired_nodes_key: String,
+	pub nodes: Vec<Node>,
+}
+
+impl AppState {
+	fn release(&self, id: &str) -> Option<&Release> {
+		self.releases
+			.iter()
+			.find(|record| record.id == id)
+			.map(|record| &record.release)
+	}
+
+	/// Makes `id` the release that serves. The nodes are replaced even when
+	/// it already was.
+	fn activate(&mut self, id: &str) {
+		self.active_release = Some(id.to_owned());
+		self.generation += 1;
+	}
+
+	/// Drops the oldest releases over the limit and returns their ids. The
+	/// active release and `keep` stay.
+	fn trim_releases(&mut self, keep: &str) -> Vec<String> {
+		let mut dropped = Vec::new();
+		while self.releases.len() > MAX_RELEASES {
+			let Some(index) = self.releases.iter().position(|record| {
+				record.id != keep && self.active_release.as_deref() != Some(&record.id)
+			}) else {
+				break;
+			};
+			dropped.push(self.releases.remove(index).id);
+		}
+		dropped
+	}
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AppView {
+	pub id: String,
+	pub config: AppConfig,
+	pub active_release: Option<String>,
+	pub generation: u64,
+	pub created_at: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReleaseView {
+	pub id: String,
+	/// `building`, `built`, `active` or `failed`.
+	pub status: String,
+	#[serde(skip_serializing_if = "Option::is_none")]
+	pub size_bytes: Option<u64>,
+	#[serde(skip_serializing_if = "Option::is_none")]
+	pub error: Option<BuildError>,
+	pub created_at: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BuildError {
+	pub code: String,
+	pub message: String,
+}
+
+impl ReleaseView {
+	fn new(record: &ReleaseRecord, active: Option<&str>) -> Self {
+		let (status, size_bytes, error) = match &record.release {
+			Release::Queued | Release::Building => ("building", None, None),
+			Release::Built { size_bytes, .. } if active == Some(&record.id) => {
+				("active", Some(*size_bytes), None)
+			}
+			Release::Built { size_bytes, .. } => ("built", Some(*size_bytes), None),
+			Release::Failed { code, message } => (
+				"failed",
+				None,
+				Some(BuildError {
+					code: code.clone(),
+					message: message.clone(),
+				}),
+			),
+		};
+		Self {
+			id: record.id.clone(),
+			status: status.to_owned(),
+			size_bytes,
+			error,
+			created_at: record.created_at_ms,
+		}
+	}
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NodeView {
+	pub id: String,
+	pub state: NodeState,
+	pub release: String,
+	pub age_ms: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StatusView {
+	/// `empty` has no release, `idle` no node, `starting` no ready node yet,
+	/// `running` at least one.
+	pub state: String,
+	pub active_release: Option<String>,
+	pub generation: u64,
+	pub nodes: Vec<NodeView>,
+	/// The actors on the app's nodes, as the Engine counts them.
+	pub actors: u32,
+}
+
+/// What it takes to run the app's active release in a VM.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Resolved {
+	pub release: String,
+	pub digest: String,
+	pub entry: String,
+	pub env: BTreeMap<String, String>,
+	pub vm: VmConfig,
+	pub generation: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ActorToken {
+	pub token: String,
+	pub actor_id: String,
+	/// The app's namespace, which a client needs beside the token.
+	pub namespace: String,
+	pub expires_at: i64,
+}
+
+/// Calls to `dynamicApps.release` actors. `ClientReleases` in the service.
+#[async_trait]
+pub(crate) trait Releases: Send + Sync + 'static {
+	/// Starts the build of `files` as this release.
+	async fn build(
+		&self,
+		app_id: &str,
+		release_id: &str,
+		files: &BTreeMap<String, Vec<u8>>,
+	) -> Result<Release>;
+	/// Marks this release built from a package another app's release built.
+	async fn adopt(
+		&self,
+		app_id: &str,
+		release_id: &str,
+		digest: &str,
+		size_bytes: u64,
+		entry: &str,
+	) -> Result<Release>;
+	/// A release that was never deployed is an error.
+	async fn get(&self, app_id: &str, release_id: &str) -> Result<Release>;
+	async fn destroy(&self, app_id: &str, release_id: &str);
+}
+
+pub(crate) struct ClientReleases(pub(crate) Client);
+
+impl ClientReleases {
+	fn key(app_id: &str, release_id: &str) -> Vec<String> {
+		vec![app_id.to_owned(), release_id.to_owned()]
+	}
+}
+
+#[async_trait]
+impl Releases for ClientReleases {
+	async fn build(
+		&self,
+		app_id: &str,
+		release_id: &str,
+		files: &BTreeMap<String, Vec<u8>>,
+	) -> Result<Release> {
+		let files: SourceFiles = files
+			.iter()
+			.map(|(path, bytes)| (path.clone(), FileContent::from_bytes(bytes)))
+			.collect();
+		let release = self
+			.0
+			.get_or_create(
+				RELEASE_ACTOR,
+				Self::key(app_id, release_id),
+				Default::default(),
+			)?
+			.action("build", vec![json!({ "files": files })])
+			.await?;
+		Ok(serde_json::from_value(release)?)
+	}
+
+	async fn adopt(
+		&self,
+		app_id: &str,
+		release_id: &str,
+		digest: &str,
+		size_bytes: u64,
+		entry: &str,
+	) -> Result<Release> {
+		let release = self
+			.0
+			.get_or_create(
+				RELEASE_ACTOR,
+				Self::key(app_id, release_id),
+				Default::default(),
+			)?
+			.action(
+				"adopt",
+				vec![json!({ "digest": digest, "sizeBytes": size_bytes, "entry": entry })],
+			)
+			.await?;
+		Ok(serde_json::from_value(release)?)
+	}
+
+	async fn get(&self, app_id: &str, release_id: &str) -> Result<Release> {
+		let release = self
+			.0
+			.get(
+				RELEASE_ACTOR,
+				Self::key(app_id, release_id),
+				GetOptions::default(),
+			)?
+			.action("get", vec![json!({})])
+			.await?;
+		Ok(serde_json::from_value(release)?)
+	}
+
+	async fn destroy(&self, app_id: &str, release_id: &str) {
+		let destroyed = match self.0.get(
+			RELEASE_ACTOR,
+			Self::key(app_id, release_id),
+			GetOptions::default(),
+		) {
+			Ok(release) => release.action("destroy", vec![json!({})]).await.map(|_| ()),
+			Err(error) => Err(error),
+		};
+		if let Err(error) = destroyed {
+			tracing::debug!(?error, app_id, release_id, "release was not destroyed");
+		}
+	}
+}
+
+/// Where an app's state is kept: the actor's state in the service.
+pub(crate) trait Store: Send + Sync {
+	fn get(&self) -> AppState;
+	/// Changes the state in one step, so two changes never mix.
+	fn change(&self, change: &mut dyn FnMut(&mut AppState));
+}
+
+/// What the app calls. The service's clients here; stubs in tests.
+pub(crate) struct Deps {
+	pub(crate) engine: Arc<dyn Engine>,
+	pub(crate) vms: Arc<dyn Vms>,
+	pub(crate) releases: Arc<dyn Releases>,
+	/// Where the Engine reaches Services.
+	pub(crate) services_url: String,
+	pub(crate) now_ms: Arc<dyn Fn() -> i64 + Send + Sync>,
+}
+
+/// One app, as its actor's actions see it.
+pub(crate) struct App<'a> {
+	pub(crate) app_id: &'a str,
+	pub(crate) deps: &'a Deps,
+	pub(crate) store: &'a dyn Store,
+	/// Held by every action that changes the config or the releases, so they
+	/// run one at a time.
+	pub(crate) change: &'a tokio::sync::Mutex<()>,
+}
+
+/// What `deploy` takes: the app's files, or a built release of another app.
+#[derive(Debug, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Deploy {
+	#[serde(default)]
+	pub source: Option<SourceFiles>,
+	#[serde(default)]
+	pub from: Option<DeployFrom>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DeployFrom {
+	pub app: String,
+	pub release: String,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ActorTokenInput {
+	pub actor: ActorRef,
+	#[serde(default)]
+	pub ttl_seconds: Option<u64>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ActorRef {
+	pub name: String,
+	pub key: Vec<String>,
+}
+
+impl App<'_> {
+	fn now(&self) -> i64 {
+		(self.deps.now_ms)()
+	}
+
+	fn namespace(&self) -> String {
+		namespace(self.app_id)
+	}
+
+	/// Changes the state and returns what `change` returns.
+	fn change_state<R>(&self, change: impl FnOnce(&mut AppState) -> R) -> R {
+		let mut change = Some(change);
+		let mut out = None;
+		self.store.change(&mut |state| {
+			if let Some(change) = change.take() {
+				out = Some(change(state));
+			}
+		});
+		out.expect("the store runs the change once")
+	}
+
+	/// The state of an app that `create` made.
+	fn created(&self) -> Result<AppState> {
+		let state = self.store.get();
+		if state.created_at_ms.is_none() {
+			return Err(user_error(
+				"app_not_found",
+				format!("app {} does not exist", self.app_id),
+			));
+		}
+		Ok(state)
+	}
+
+	fn view(&self, state: &AppState) -> AppView {
+		AppView {
+			id: self.app_id.to_owned(),
+			config: state.config.clone(),
+			active_release: state.active_release.clone(),
+			generation: state.generation,
+			created_at: state.created_at_ms.unwrap_or_default(),
+		}
+	}
+
+	fn release_view(&self, state: &AppState, id: &str) -> Result<ReleaseView> {
+		state
+			.releases
+			.iter()
+			.find(|record| record.id == id)
+			.map(|record| ReleaseView::new(record, state.active_release.as_deref()))
+			.with_context(|| format!("release {id} is not recorded"))
+	}
+
+	fn pool_config(&self, state: &AppState) -> PoolConfig {
+		let slots = state.config.scaling.max_actors_per_node;
+		PoolConfig {
+			slots_per_node: slots,
+			// A node is asked for before the last one is full.
+			headroom_slots: slots.div_ceil(4),
+			drain_on_version_upgrade: true,
+			desired_nodes: DesiredNodesConfig {
+				url: format!(
+					"{}/dynamic-apps/v1/apps/{}/desired-nodes?key={}",
+					self.deps.services_url.trim_end_matches('/'),
+					self.app_id,
+					state.desired_nodes_key
+				),
+				timeout_ms: NODE_WAIT_MS,
+			},
+		}
+	}
+
+	pub(crate) async fn create(&self, input: ConfigInput) -> Result<AppView> {
+		let _change = self.change.lock().await;
+		validate_app_id(self.app_id)?;
+		let mut state = self.store.get();
+		if state.created_at_ms.is_some() {
+			return Err(user_error(
+				"app_exists",
+				format!("app {} already exists", self.app_id),
+			));
+		}
+		state.config = AppConfig::default().merged(input)?;
+		// Kept across a failed attempt, so the pool's URL never changes.
+		if state.desired_nodes_key.is_empty() {
+			state.desired_nodes_key = random_key()?;
+		}
+		let (config, key) = (state.config.clone(), state.desired_nodes_key.clone());
+		self.change_state(|state| {
+			state.config = config;
+			state.desired_nodes_key = key;
+		});
+
+		let namespace = self.namespace();
+		self.deps.engine.create_namespace(&namespace).await?;
+		let pool = self.pool_config(&state);
+		if let Err(error) = self.deps.engine.put_pool(&namespace, &pool).await {
+			// The Engine keeps the name of a namespace it removed.
+			if is_engine_error(&error, "namespace", "archived") {
+				return Err(user_error(
+					"app_id_taken",
+					format!("app id {} belonged to an app that was deleted", self.app_id),
+				));
+			}
+			return Err(error);
+		}
+		let now = self.now();
+		let state = self.change_state(|state| {
+			state.created_at_ms = Some(now);
+			state.clone()
+		});
+		Ok(self.view(&state))
+	}
+
+	pub(crate) async fn update(&self, input: ConfigInput) -> Result<AppView> {
+		let _change = self.change.lock().await;
+		let state = self.created()?;
+		let config = state.config.merged(input)?;
+		if config.scaling != state.config.scaling {
+			let next = AppState {
+				config: config.clone(),
+				..state.clone()
+			};
+			self.deps
+				.engine
+				.put_pool(&self.namespace(), &self.pool_config(&next))
+				.await?;
+		}
+		// A connected node keeps the slots, memory and env it started with.
+		let swap = config.scaling.max_actors_per_node != state.config.scaling.max_actors_per_node
+			|| config.vm != state.config.vm
+			|| config.env != state.config.env;
+		let state = self.change_state(|state| {
+			state.config = config;
+			if swap {
+				state.generation += 1;
+			}
+			state.clone()
+		});
+		Ok(self.view(&state))
+	}
+
+	pub(crate) fn get(&self) -> Result<AppView> {
+		Ok(self.view(&self.created()?))
+	}
+
+	/// Stops the app's nodes and removes everything Dynamic Apps keeps for
+	/// it. The actor destroys itself afterwards.
+	pub(crate) async fn delete(&self) -> Result<()> {
+		let _change = self.change.lock().await;
+		let state = self.created()?;
+		for node in &state.nodes {
+			vms::destroy(self.deps.vms.as_ref(), &vm_key(self.app_id, &node.id)).await;
+		}
+		self.change_state(|state| state.nodes.clear());
+		for record in &state.releases {
+			self.deps.releases.destroy(self.app_id, &record.id).await;
+		}
+
+		// The Engine refuses while a node is connected, and the node of a VM
+		// that was just destroyed takes a moment to leave.
+		let mut attempts = if state.nodes.is_empty() {
+			1
+		} else {
+			DELETE_ATTEMPTS
+		};
+		loop {
+			match self.deps.engine.delete_namespace(&self.namespace()).await {
+				Ok(()) => break,
+				Err(error) if attempts > 1 => {
+					tracing::debug!(?error, app_id = self.app_id, "namespace not deleted yet");
+					attempts -= 1;
+					tokio::time::sleep(DELETE_RETRY).await;
+				}
+				Err(error) => return Err(error),
+			}
+		}
+		self.change_state(|state| *state = AppState::default());
+		Ok(())
+	}
+
+	pub(crate) async fn deploy(&self, input: Deploy) -> Result<ReleaseView> {
+		match (input.source, input.from) {
+			(Some(source), None) => self.deploy_source(source).await,
+			(None, Some(from)) => self.promote(from).await,
+			_ => Err(user_error(
+				"invalid_deploy",
+				"deploy takes either source or from",
+			)),
+		}
+	}
+
+	async fn deploy_source(&self, source: SourceFiles) -> Result<ReleaseView> {
+		let files = source_bytes(source)?;
+		validate_source(&files)?;
+		let id = compute_release_id(&files);
+		let _change = self.change.lock().await;
+		let state = self.created()?;
+		// The same source again: there is nothing to build.
+		if let Some(Release::Built { .. }) = state.release(&id) {
+			let state = self.change_state(|state| {
+				state.activate(&id);
+				state.clone()
+			});
+			return self.release_view(&state, &id);
+		}
+		let release = self.deps.releases.build(self.app_id, &id, &files).await?;
+		self.record(&id, release).await
+	}
+
+	/// Takes a release another app built, without building it again.
+	async fn promote(&self, from: DeployFrom) -> Result<ReleaseView> {
+		validate_app_id(&from.app)?;
+		let found = self
+			.deps
+			.releases
+			.get(&from.app, &from.release)
+			.await
+			.map_err(|error| {
+				tracing::debug!(?error, "the release to promote was not read");
+				user_error(
+					"release_not_found",
+					format!("app {} has no release {}", from.app, from.release),
+				)
+			})?;
+		let Release::Built {
+			digest,
+			size_bytes,
+			entry,
+		} = found
+		else {
+			return Err(user_error(
+				"release_not_built",
+				format!("release {} of app {} is not built", from.release, from.app),
+			));
+		};
+		let _change = self.change.lock().await;
+		self.created()?;
+		let release = self
+			.deps
+			.releases
+			.adopt(self.app_id, &from.release, &digest, size_bytes, &entry)
+			.await?;
+		self.record(&from.release, release).await
+	}
+
+	/// Records what a release is now. One that turns built becomes the
+	/// release that serves.
+	async fn record(&self, id: &str, release: Release) -> Result<ReleaseView> {
+		let now = self.now();
+		let (state, dropped) = self.change_state(|state| {
+			let built = matches!(release, Release::Built { .. });
+			let was_built = matches!(state.release(id), Some(Release::Built { .. }));
+			match state.releases.iter_mut().find(|record| record.id == id) {
+				Some(record) => record.release = release,
+				None => state.releases.push(ReleaseRecord {
+					id: id.to_owned(),
+					created_at_ms: now,
+					release,
+				}),
+			}
+			if built && !was_built {
+				state.activate(id);
+			}
+			let dropped = state.trim_releases(id);
+			(state.clone(), dropped)
+		});
+		for dropped in dropped {
+			self.deps.releases.destroy(self.app_id, &dropped).await;
+		}
+		self.release_view(&state, id)
+	}
+
+	/// A build ended. Reads how from the release itself. A notice for a
+	/// release the app is not waiting on changes nothing, so a late or
+	/// repeated one cannot undo a later `activate`.
+	pub(crate) async fn release_built(&self, id: &str) -> Result<()> {
+		let _change = self.change.lock().await;
+		let state = self.store.get();
+		if !matches!(state.release(id), Some(Release::Queued | Release::Building)) {
+			return Ok(());
+		}
+		let release = self.deps.releases.get(self.app_id, id).await?;
+		self.record(id, release).await?;
+		Ok(())
+	}
+
+	/// The app's releases, newest first.
+	pub(crate) async fn releases(&self) -> Result<Vec<ReleaseView>> {
+		let state = self.created()?;
+		for record in &state.releases {
+			// A build's last notice can be lost. Asking again finds how it ended.
+			if matches!(record.release, Release::Queued | Release::Building) {
+				if let Err(error) = self.release_built(&record.id).await {
+					tracing::warn!(?error, release_id = record.id, "release was not read");
+				}
+			}
+		}
+		let state = self.store.get();
+		Ok(state
+			.releases
+			.iter()
+			.rev()
+			.map(|record| ReleaseView::new(record, state.active_release.as_deref()))
+			.collect())
+	}
+
+	pub(crate) async fn activate(&self, id: &str) -> Result<ReleaseView> {
+		let _change = self.change.lock().await;
+		let state = self.created()?;
+		match state.release(id) {
+			Some(Release::Built { .. }) => {}
+			Some(_) => {
+				return Err(user_error(
+					"release_not_built",
+					format!("release {id} is not built"),
+				))
+			}
+			None => {
+				return Err(user_error(
+					"release_not_found",
+					format!("app {} has no release {id}", self.app_id),
+				))
+			}
+		}
+		let state = self.change_state(|state| {
+			state.activate(id);
+			state.clone()
+		});
+		self.release_view(&state, id)
+	}
+
+	/// A token that reaches one actor of the app and nothing else. Getting
+	/// the actor's ID creates the actor, which can start a node.
+	pub(crate) async fn actor_token(&self, input: ActorTokenInput) -> Result<ActorToken> {
+		self.created()?;
+		let ttl = input.ttl_seconds.unwrap_or(DEFAULT_TOKEN_SECONDS);
+		if ttl == 0 || ttl > MAX_TOKEN_SECONDS {
+			return Err(user_error(
+				"invalid_ttl",
+				format!("ttlSeconds must be 1 to {MAX_TOKEN_SECONDS}"),
+			));
+		}
+		if input.actor.name.is_empty() {
+			return Err(user_error("invalid_actor", "actor.name must not be empty"));
+		}
+		let namespace = self.namespace();
+		// A grant names an actor by its ID, not by its name and key.
+		let actor_id = self
+			.deps
+			.engine
+			.get_or_create_actor(&namespace, &input.actor.name, &input.actor.key)
+			.await?;
+		let token = self
+			.deps
+			.engine
+			.create_token(&TokenRequest {
+				namespace: namespace.clone(),
+				duration: ttl,
+				grants: vec![Grant::new(
+					"actor_gateway",
+					GrantTarget::Id(actor_id.clone()),
+					&["read"],
+				)],
+			})
+			.await?;
+		Ok(ActorToken {
+			token,
+			actor_id,
+			namespace,
+			expires_at: self.now() + ttl as i64 * 1000,
+		})
+	}
+
+	pub(crate) async fn status(&self) -> Result<StatusView> {
+		let state = self.created()?;
+		let now = self.now();
+		let ready = state
+			.nodes
+			.iter()
+			.any(|node| node.state == NodeState::Ready);
+		let app_state = match (&state.active_release, state.nodes.is_empty(), ready) {
+			(None, ..) => "empty",
+			(Some(_), true, _) => "idle",
+			(Some(_), false, false) => "starting",
+			(Some(_), false, true) => "running",
+		};
+		let pool = self.deps.engine.get_pool(&self.namespace()).await?;
+		Ok(StatusView {
+			state: app_state.to_owned(),
+			active_release: state.active_release.clone(),
+			generation: state.generation,
+			nodes: state
+				.nodes
+				.iter()
+				.map(|node| NodeView {
+					id: node.id.clone(),
+					state: node.state,
+					release: node.release.clone(),
+					age_ms: now - node.born_ms,
+				})
+				.collect(),
+			actors: pool.stats.map_or(0, |stats| stats.actors),
+		})
+	}
+
+	pub(crate) fn resolve(&self) -> Result<Resolved> {
+		let state = self.created()?;
+		let Some(id) = state.active_release.clone() else {
+			return Err(user_error(
+				"no_active_release",
+				format!("app {} has no active release", self.app_id),
+			));
+		};
+		let Some(Release::Built { digest, entry, .. }) = state.release(&id) else {
+			return Err(anyhow!("the active release {id} is not built"));
+		};
+		Ok(Resolved {
+			digest: digest.clone(),
+			entry: entry.clone(),
+			release: id,
+			env: state.config.env,
+			vm: state.config.vm,
+			generation: state.generation,
+		})
+	}
+}
+
+/// 32 random bytes as hex.
+fn random_key() -> Result<String> {
+	let mut bytes = [0u8; 32];
+	getrandom::fill(&mut bytes).map_err(|error| anyhow!("no random bytes: {error}"))?;
+	Ok(hex::encode(bytes))
+}
+
+pub(crate) fn now_ms() -> i64 {
+	std::time::SystemTime::now()
+		.duration_since(std::time::UNIX_EPOCH)
+		.map_or(0, |elapsed| elapsed.as_millis() as i64)
+}
+
+type BoxFuture<T> = Pin<Box<dyn Future<Output = Result<T>> + Send>>;
+
+pub struct AppActor {
+	change: tokio::sync::Mutex<()>,
+}
+
+struct CtxStore(Ctx<AppActor>);
+
+impl Store for CtxStore {
+	fn get(&self) -> AppState {
+		self.0.state().clone()
+	}
+
+	fn change(&self, change: &mut dyn FnMut(&mut AppState)) {
+		// The guard saves the state when it is dropped.
+		change(&mut self.0.state_mut());
+	}
+}
+
+/// What one action needs to act on its app.
+struct Parts {
+	app_id: String,
+	deps: Deps,
+	store: CtxStore,
+}
+
+impl Parts {
+	fn new(ctx: &Ctx<AppActor>) -> Result<Self> {
+		let [ActorKeySegment::String(app_id)] = ctx.key().as_slice() else {
+			return Err(user_error("invalid_key", "an app's key is [appId]"));
+		};
+		let shared = crate::shared()?;
+		let client = ctx.client()?;
+		Ok(Self {
+			app_id: app_id.clone(),
+			deps: Deps {
+				engine: shared.engine.clone(),
+				vms: Arc::new(ClientVms(client.clone())),
+				releases: Arc::new(ClientReleases(client)),
+				services_url: shared.config.services_url.clone(),
+				now_ms: Arc::new(now_ms),
+			},
+			store: CtxStore(ctx.clone()),
+		})
+	}
+
+	fn app<'a>(&'a self, actor: &'a AppActor) -> App<'a> {
+		App {
+			app_id: &self.app_id,
+			deps: &self.deps,
+			store: &self.store,
+			change: &actor.change,
+		}
+	}
+}
+
+/// Reads an action's one argument as an object. An action's arguments
+/// arrive as an array, and a struct whose fields are all optional would
+/// otherwise take that array as its fields in order: `[{}]` as an empty `env`.
+fn from_object<'de, D, T>(deserializer: D) -> Result<T, D::Error>
+where
+	D: serde::Deserializer<'de>,
+	T: serde::de::DeserializeOwned,
+{
+	let object = serde_json::Map::<String, serde_json::Value>::deserialize(deserializer)?;
+	serde_json::from_value(object.into()).map_err(serde::de::Error::custom)
+}
+
+/// Makes the app: its namespace and its pool.
+#[derive(Debug, Default, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct Create(#[serde(deserialize_with = "from_object")] pub ConfigInput);
+
+impl Action for Create {
+	type Output = AppView;
+	const NAME: &'static str = "create";
+}
+
+#[derive(Debug, Default, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct Update(#[serde(deserialize_with = "from_object")] pub ConfigInput);
+
+impl Action for Update {
+	type Output = AppView;
+	const NAME: &'static str = "update";
+}
+
+#[derive(Debug, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Get {}
+
+impl Action for Get {
+	type Output = AppView;
+	const NAME: &'static str = "get";
+}
+
+#[derive(Debug, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Delete {}
+
+impl Action for Delete {
+	type Output = ();
+	const NAME: &'static str = "delete";
+}
+
+impl Action for Deploy {
+	type Output = ReleaseView;
+	const NAME: &'static str = "deploy";
+}
+
+#[derive(Debug, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ListReleases {}
+
+impl Action for ListReleases {
+	type Output = Vec<ReleaseView>;
+	const NAME: &'static str = "releases";
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Activate {
+	pub id: String,
+}
+
+impl Action for Activate {
+	type Output = ReleaseView;
+	const NAME: &'static str = "activate";
+}
+
+impl Action for ActorTokenInput {
+	type Output = ActorToken;
+	const NAME: &'static str = "actorToken";
+}
+
+#[derive(Debug, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Status {}
+
+impl Action for Status {
+	type Output = StatusView;
+	const NAME: &'static str = "status";
+}
+
+/// For the fetch route: what runs the app's active release.
+#[derive(Debug, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Resolve {}
+
+impl Action for Resolve {
+	type Output = Resolved;
+	const NAME: &'static str = "resolve";
+}
+
+/// From a release actor: its build ended.
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ReleaseBuilt {
+	pub release_id: String,
+}
+
+impl Action for ReleaseBuilt {
+	type Output = ();
+	const NAME: &'static str = "releaseBuilt";
+}
+
+#[async_trait]
+impl Actor for AppActor {
+	type State = AppState;
+	type Input = ();
+	type Actions = (
+		Create,
+		Update,
+		Get,
+		Delete,
+		Deploy,
+		ListReleases,
+		Activate,
+		ActorTokenInput,
+		Status,
+		Resolve,
+		ReleaseBuilt,
+	);
+	type Events = ();
+	type Queue = ();
+	type ConnParams = ();
+	type ConnState = ();
+	type Action = action::Raw;
+
+	async fn create_state(_ctx: &Ctx<Self>, _input: Self::Input) -> Result<Self::State> {
+		Ok(AppState::default())
+	}
+
+	async fn create(_ctx: &Ctx<Self>) -> Result<Self> {
+		Ok(Self {
+			change: tokio::sync::Mutex::new(()),
+		})
+	}
+}
+
+impl Handles<Create> for AppActor {
+	type Future = BoxFuture<AppView>;
+
+	fn handle(self: Arc<Self>, ctx: Ctx<Self>, action: Create) -> Self::Future {
+		Box::pin(async move { Parts::new(&ctx)?.app(&self).create(action.0).await })
+	}
+}
+
+impl Handles<Update> for AppActor {
+	type Future = BoxFuture<AppView>;
+
+	fn handle(self: Arc<Self>, ctx: Ctx<Self>, action: Update) -> Self::Future {
+		Box::pin(async move { Parts::new(&ctx)?.app(&self).update(action.0).await })
+	}
+}
+
+impl Handles<Get> for AppActor {
+	type Future = BoxFuture<AppView>;
+
+	fn handle(self: Arc<Self>, ctx: Ctx<Self>, _action: Get) -> Self::Future {
+		Box::pin(async move { Parts::new(&ctx)?.app(&self).get() })
+	}
+}
+
+impl Handles<Delete> for AppActor {
+	type Future = BoxFuture<()>;
+
+	fn handle(self: Arc<Self>, ctx: Ctx<Self>, _action: Delete) -> Self::Future {
+		Box::pin(async move {
+			let parts = Parts::new(&ctx)?;
+			parts.app(&self).delete().await?;
+			// The app's logs go with it.
+			let logs = ctx.client().and_then(|client| {
+				client.get(
+					LOGS_ACTOR,
+					vec![parts.app_id.clone()],
+					GetOptions::default(),
+				)
+			});
+			let destroyed = match logs {
+				Ok(logs) => logs.action("destroy", vec![json!({})]).await.map(|_| ()),
+				Err(error) => Err(error),
+			};
+			if let Err(error) = destroyed {
+				tracing::debug!(?error, "the app's logs were not destroyed");
+			}
+			ctx.destroy()
+		})
+	}
+}
+
+impl Handles<Deploy> for AppActor {
+	type Future = BoxFuture<ReleaseView>;
+
+	fn handle(self: Arc<Self>, ctx: Ctx<Self>, action: Deploy) -> Self::Future {
+		Box::pin(async move { Parts::new(&ctx)?.app(&self).deploy(action).await })
+	}
+}
+
+impl Handles<ListReleases> for AppActor {
+	type Future = BoxFuture<Vec<ReleaseView>>;
+
+	fn handle(self: Arc<Self>, ctx: Ctx<Self>, _action: ListReleases) -> Self::Future {
+		Box::pin(async move { Parts::new(&ctx)?.app(&self).releases().await })
+	}
+}
+
+impl Handles<Activate> for AppActor {
+	type Future = BoxFuture<ReleaseView>;
+
+	fn handle(self: Arc<Self>, ctx: Ctx<Self>, action: Activate) -> Self::Future {
+		Box::pin(async move { Parts::new(&ctx)?.app(&self).activate(&action.id).await })
+	}
+}
+
+impl Handles<ActorTokenInput> for AppActor {
+	type Future = BoxFuture<ActorToken>;
+
+	fn handle(self: Arc<Self>, ctx: Ctx<Self>, action: ActorTokenInput) -> Self::Future {
+		Box::pin(async move { Parts::new(&ctx)?.app(&self).actor_token(action).await })
+	}
+}
+
+impl Handles<Status> for AppActor {
+	type Future = BoxFuture<StatusView>;
+
+	fn handle(self: Arc<Self>, ctx: Ctx<Self>, _action: Status) -> Self::Future {
+		Box::pin(async move { Parts::new(&ctx)?.app(&self).status().await })
+	}
+}
+
+impl Handles<Resolve> for AppActor {
+	type Future = BoxFuture<Resolved>;
+
+	fn handle(self: Arc<Self>, ctx: Ctx<Self>, _action: Resolve) -> Self::Future {
+		Box::pin(async move { Parts::new(&ctx)?.app(&self).resolve() })
+	}
+}
+
+impl Handles<ReleaseBuilt> for AppActor {
+	type Future = BoxFuture<()>;
+
+	fn handle(self: Arc<Self>, ctx: Ctx<Self>, action: ReleaseBuilt) -> Self::Future {
+		Box::pin(async move {
+			Parts::new(&ctx)?
+				.app(&self)
+				.release_built(&action.release_id)
+				.await
+		})
+	}
+}
+
+#[cfg(test)]
+#[path = "../tests/unit/app.rs"]
+mod tests;

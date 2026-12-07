@@ -37,7 +37,8 @@ pub struct Pool {
 	#[serde(default)]
 	pub headroom_slots: u32,
 	pub desired_nodes: Option<DesiredNodesConfig>,
-	/// What the pool counts now. Absent on an Engine that does not report it.
+	/// What the pool counts now. Absent while the Engine cannot count.
+	#[serde(skip)]
 	pub stats: Option<PoolStats>,
 }
 
@@ -259,6 +260,8 @@ impl Engine for EngineClient {
 		#[derive(Deserialize)]
 		struct Response {
 			pool: Pool,
+			// The counts come beside the pool's settings, not inside them.
+			stats: Option<PoolStats>,
 		}
 		let response: Response = self
 			.send(
@@ -267,7 +270,10 @@ impl Engine for EngineClient {
 				None,
 			)
 			.await?;
-		Ok(response.pool)
+		Ok(Pool {
+			stats: response.stats,
+			..response.pool
+		})
 	}
 
 	async fn list_pool_nodes(&self, namespace: &str) -> Result<Vec<PoolNode>> {

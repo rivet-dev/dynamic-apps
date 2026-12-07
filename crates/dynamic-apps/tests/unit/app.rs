@@ -1,0 +1,769 @@
+use std::sync::atomic::{AtomicI64, Ordering};
+use std::sync::Mutex;
+
+use serde_json::Value;
+
+use super::*;
+use crate::engine::{Pool, PoolNode, PoolStats};
+
+pub(crate) fn error_code(error: &anyhow::Error) -> String {
+	let error = rivet_error::RivetError::extract(error);
+	format!("{}.{}", error.group(), error.code())
+}
+
+/// An Engine that records what it was asked.
+#[derive(Default)]
+pub(crate) struct StubEngine {
+	pub(crate) calls: Mutex<Vec<String>>,
+	pub(crate) pools: Mutex<Vec<PoolConfig>>,
+	pub(crate) tokens: Mutex<Vec<TokenRequest>>,
+	/// The keys the Engine lists as connected nodes.
+	pub(crate) connected: Mutex<Vec<String>>,
+}
+
+impl StubEngine {
+	fn called(&self, call: impl Into<String>) {
+		self.calls.lock().unwrap().push(call.into());
+	}
+
+	pub(crate) fn calls(&self) -> Vec<String> {
+		self.calls.lock().unwrap().clone()
+	}
+}
+
+#[async_trait]
+impl Engine for StubEngine {
+	async fn create_namespace(&self, namespace: &str) -> Result<()> {
+		self.called(format!("create_namespace {namespace}"));
+		Ok(())
+	}
+
+	async fn put_pool(&self, namespace: &str, pool: &PoolConfig) -> Result<()> {
+		self.called(format!("put_pool {namespace}"));
+		self.pools.lock().unwrap().push(pool.clone());
+		Ok(())
+	}
+
+	async fn get_pool(&self, _namespace: &str) -> Result<Pool> {
+		Ok(Pool {
+			slots_per_node: Some(32),
+			headroom_slots: 8,
+			desired_nodes: None,
+			stats: Some(PoolStats {
+				nodes: 1,
+				actors: 7,
+			}),
+		})
+	}
+
+	async fn list_pool_nodes(&self, _namespace: &str) -> Result<Vec<PoolNode>> {
+		self.called("list_pool_nodes");
+		Ok(self
+			.connected
+			.lock()
+			.unwrap()
+			.iter()
+			.map(|key| PoolNode {
+				key: key.clone(),
+				connected: true,
+				stopping: false,
+			})
+			.collect())
+	}
+
+	async fn create_token(&self, request: &TokenRequest) -> Result<String> {
+		self.tokens.lock().unwrap().push(request.clone());
+		Ok("token".to_owned())
+	}
+
+	async fn get_or_create_actor(
+		&self,
+		namespace: &str,
+		name: &str,
+		key: &[String],
+	) -> Result<String> {
+		self.called(format!("get_or_create_actor {namespace} {name} {key:?}"));
+		Ok(format!("id-of-{name}-{}", key.join("-")))
+	}
+
+	async fn delete_namespace(&self, namespace: &str) -> Result<()> {
+		self.called(format!("delete_namespace {namespace}"));
+		Ok(())
+	}
+}
+
+/// Release actors that never build: a test says how each build ended.
+#[derive(Default)]
+pub(crate) struct StubReleases {
+	pub(crate) calls: Mutex<Vec<String>>,
+	pub(crate) releases: Mutex<BTreeMap<(String, String), Release>>,
+}
+
+impl StubReleases {
+	pub(crate) fn set(&self, app_id: &str, release_id: &str, release: Release) {
+		self.releases
+			.lock()
+			.unwrap()
+			.insert((app_id.to_owned(), release_id.to_owned()), release);
+	}
+
+	fn calls(&self) -> Vec<String> {
+		self.calls.lock().unwrap().clone()
+	}
+}
+
+#[async_trait]
+impl Releases for StubReleases {
+	async fn build(
+		&self,
+		app_id: &str,
+		release_id: &str,
+		_files: &BTreeMap<String, Vec<u8>>,
+	) -> Result<Release> {
+		self.calls
+			.lock()
+			.unwrap()
+			.push(format!("build {app_id} {release_id}"));
+		self.set(app_id, release_id, Release::Building);
+		Ok(Release::Building)
+	}
+
+	async fn adopt(
+		&self,
+		app_id: &str,
+		release_id: &str,
+		digest: &str,
+		size_bytes: u64,
+		entry: &str,
+	) -> Result<Release> {
+		self.calls
+			.lock()
+			.unwrap()
+			.push(format!("adopt {app_id} {release_id} {digest}"));
+		let release = Release::Built {
+			digest: digest.to_owned(),
+			size_bytes,
+			entry: entry.to_owned(),
+		};
+		self.set(app_id, release_id, release.clone());
+		Ok(release)
+	}
+
+	async fn get(&self, app_id: &str, release_id: &str) -> Result<Release> {
+		self.releases
+			.lock()
+			.unwrap()
+			.get(&(app_id.to_owned(), release_id.to_owned()))
+			.cloned()
+			.context("no such release")
+	}
+
+	async fn destroy(&self, app_id: &str, release_id: &str) {
+		self.calls
+			.lock()
+			.unwrap()
+			.push(format!("destroy {app_id} {release_id}"));
+	}
+}
+
+/// VMs that record every call and answer each from `answer`.
+pub(crate) struct StubVms {
+	pub(crate) calls: Mutex<Vec<(Vec<String>, String, Value)>>,
+	#[allow(clippy::type_complexity)]
+	pub(crate) answer: Box<dyn Fn(&[String], &str, &Value) -> Result<Value> + Send + Sync>,
+}
+
+impl Default for StubVms {
+	fn default() -> Self {
+		Self {
+			calls: Mutex::new(Vec::new()),
+			answer: Box::new(|_, _, _| Ok(json!({}))),
+		}
+	}
+}
+
+#[async_trait]
+impl Vms for StubVms {
+	async fn call(
+		&self,
+		key: &[String],
+		_config: Option<&Value>,
+		action: &str,
+		input: Value,
+	) -> Result<Value> {
+		let answer = (self.answer)(key, action, &input);
+		self.calls
+			.lock()
+			.unwrap()
+			.push((key.to_vec(), action.to_owned(), input));
+		answer
+	}
+}
+
+pub(crate) struct MemStore(pub(crate) Mutex<AppState>);
+
+impl Store for MemStore {
+	fn get(&self) -> AppState {
+		self.0.lock().unwrap().clone()
+	}
+
+	fn change(&self, change: &mut dyn FnMut(&mut AppState)) {
+		change(&mut self.0.lock().unwrap());
+	}
+}
+
+/// One app with stubs for everything it calls and a clock the test moves.
+pub(crate) struct Harness {
+	pub(crate) engine: Arc<StubEngine>,
+	pub(crate) releases: Arc<StubReleases>,
+	#[allow(dead_code)]
+	pub(crate) vms: Arc<StubVms>,
+	#[allow(dead_code)]
+	pub(crate) clock: Arc<AtomicI64>,
+	pub(crate) deps: Deps,
+	pub(crate) store: MemStore,
+	change: tokio::sync::Mutex<()>,
+}
+
+impl Harness {
+	pub(crate) fn new() -> Self {
+		Self::with_vms(StubVms::default())
+	}
+
+	pub(crate) fn with_vms(vms: StubVms) -> Self {
+		let engine = Arc::new(StubEngine::default());
+		let releases = Arc::new(StubReleases::default());
+		let vms = Arc::new(vms);
+		let clock = Arc::new(AtomicI64::new(1_000_000));
+		let now = clock.clone();
+		Self {
+			deps: Deps {
+				engine: engine.clone(),
+				vms: vms.clone(),
+				releases: releases.clone(),
+				services_url: "http://services.test/".to_owned(),
+				now_ms: Arc::new(move || now.load(Ordering::SeqCst)),
+			},
+			engine,
+			releases,
+			vms,
+			clock,
+			store: MemStore(Mutex::new(AppState::default())),
+			change: tokio::sync::Mutex::new(()),
+		}
+	}
+
+	pub(crate) fn app(&self) -> App<'_> {
+		App {
+			app_id: "acme",
+			deps: &self.deps,
+			store: &self.store,
+			change: &self.change,
+		}
+	}
+
+	pub(crate) fn state(&self) -> AppState {
+		self.store.get()
+	}
+
+	/// Deploys a source that differs by `name`, ends its build as `built`
+	/// says, and returns the release's id.
+	pub(crate) async fn deploy(&self, name: &str, built: bool) -> String {
+		let view = self.app().deploy(source(name)).await.unwrap();
+		assert_eq!(view.status, "building");
+		let release = if built {
+			Release::Built {
+				digest: format!("sha256:{name}"),
+				size_bytes: 42,
+				entry: "dist/main.mjs".to_owned(),
+			}
+		} else {
+			Release::Failed {
+				code: "install_failed".to_owned(),
+				message: "npm install exited with code 1".to_owned(),
+			}
+		};
+		self.releases.set("acme", &view.id, release);
+		self.app().release_built(&view.id).await.unwrap();
+		view.id
+	}
+}
+
+fn source(name: &str) -> Deploy {
+	Deploy {
+		source: Some(SourceFiles::from([
+			(
+				"package.json".to_owned(),
+				FileContent::Text("{}".to_owned()),
+			),
+			(
+				"index.ts".to_owned(),
+				FileContent::Text(format!("export const name = {name:?};")),
+			),
+		])),
+		from: None,
+	}
+}
+
+fn env(pairs: &[(&str, &str)]) -> ConfigInput {
+	ConfigInput {
+		env: Some(
+			pairs
+				.iter()
+				.map(|(key, value)| ((*key).to_owned(), (*value).to_owned()))
+				.collect(),
+		),
+		..ConfigInput::default()
+	}
+}
+
+fn scaling(change: impl FnOnce(&mut ScalingInput)) -> ConfigInput {
+	let mut scaling = ScalingInput::default();
+	change(&mut scaling);
+	ConfigInput {
+		scaling: Some(scaling),
+		..ConfigInput::default()
+	}
+}
+
+#[tokio::test]
+async fn create_refuses_reserved_env_keys() {
+	let harness = Harness::new();
+	for key in ["RIVET_TOKEN", "RIVETKIT_RUNTIME", "PORT", "NODE_ENV"] {
+		let error = harness.app().create(env(&[(key, "x")])).await.unwrap_err();
+		assert_eq!(error_code(&error), "user.reserved_env_key", "{key}");
+	}
+	let error = harness
+		.app()
+		.create(env(&[("A-B", "x")]))
+		.await
+		.unwrap_err();
+	assert_eq!(error_code(&error), "user.invalid_env");
+	// A refused create asks the Engine for nothing, and there is no app yet.
+	assert!(harness.engine.calls().is_empty());
+	assert_eq!(
+		error_code(&harness.app().get().unwrap_err()),
+		"user.app_not_found"
+	);
+
+	let app = harness
+		.app()
+		.create(env(&[("LOG_LEVEL", "info")]))
+		.await
+		.unwrap();
+	assert_eq!(app.id, "acme");
+	assert_eq!(app.config.env["LOG_LEVEL"], "info");
+	assert_eq!(app.config.vm.memory_mb, 128);
+	assert_eq!(app.config.vm.network, Network::Deny);
+	assert_eq!(app.created_at, 1_000_000);
+	assert_eq!(
+		harness.engine.calls(),
+		[
+			"create_namespace dynamic-app-acme",
+			"put_pool dynamic-app-acme"
+		]
+	);
+	let pool = harness.engine.pools.lock().unwrap()[0].clone();
+	assert_eq!((pool.slots_per_node, pool.headroom_slots), (32, 8));
+	assert!(pool.drain_on_version_upgrade);
+	assert_eq!(pool.desired_nodes.timeout_ms, 30_000);
+	let key = harness.state().desired_nodes_key;
+	assert_eq!(key.len(), 64);
+	assert_eq!(
+		pool.desired_nodes.url,
+		format!("http://services.test/dynamic-apps/v1/apps/acme/desired-nodes?key={key}")
+	);
+
+	// An update is held to the same rule, and an app is made once.
+	let error = harness
+		.app()
+		.update(env(&[("PORT", "1")]))
+		.await
+		.unwrap_err();
+	assert_eq!(error_code(&error), "user.reserved_env_key");
+	let error = harness
+		.app()
+		.create(ConfigInput::default())
+		.await
+		.unwrap_err();
+	assert_eq!(error_code(&error), "user.app_exists");
+}
+
+#[tokio::test]
+async fn config_values_are_bounded() {
+	let harness = Harness::new();
+	for input in [
+		scaling(|scaling| scaling.max_nodes = Some(0)),
+		scaling(|scaling| scaling.min_nodes = Some(9)),
+		scaling(|scaling| scaling.max_actors_per_node = Some(0)),
+		ConfigInput {
+			vm: Some(VmInput {
+				memory_mb: Some(8),
+				network: None,
+			}),
+			..ConfigInput::default()
+		},
+	] {
+		let error = harness.app().create(input).await.unwrap_err();
+		assert_eq!(error_code(&error), "user.invalid_config");
+	}
+	let big = "x".repeat(MAX_ENV_BYTES);
+	let error = harness.app().create(env(&[("A", &big)])).await.unwrap_err();
+	assert_eq!(error_code(&error), "user.env_too_large");
+}
+
+#[tokio::test]
+async fn a_failed_build_leaves_the_active_release_alone() {
+	let harness = Harness::new();
+	harness.app().create(ConfigInput::default()).await.unwrap();
+	let good = harness.deploy("good", true).await;
+	let before = harness.state();
+	assert_eq!(before.active_release.as_deref(), Some(good.as_str()));
+	assert_eq!(before.generation, 1);
+
+	let bad = harness.deploy("bad", false).await;
+	let after = harness.state();
+	assert_eq!(after.active_release, before.active_release);
+	assert_eq!(after.generation, before.generation);
+	let releases = harness.app().releases().await.unwrap();
+	assert_eq!(
+		releases
+			.iter()
+			.map(|release| (release.id.as_str(), release.status.as_str()))
+			.collect::<Vec<_>>(),
+		[(bad.as_str(), "failed"), (good.as_str(), "active")]
+	);
+	assert_eq!(releases[0].error.as_ref().unwrap().code, "install_failed");
+	assert_eq!(releases[1].size_bytes, Some(42));
+
+	// A release that is not built cannot serve.
+	let error = harness.app().activate(&bad).await.unwrap_err();
+	assert_eq!(error_code(&error), "user.release_not_built");
+	let error = harness.app().activate("nope").await.unwrap_err();
+	assert_eq!(error_code(&error), "user.release_not_found");
+}
+
+#[tokio::test]
+async fn a_lost_build_notice_is_found_by_asking() {
+	let harness = Harness::new();
+	harness.app().create(ConfigInput::default()).await.unwrap();
+	let view = harness.app().deploy(source("a")).await.unwrap();
+	// The build ends, and the release's notice never arrives.
+	harness.releases.set(
+		"acme",
+		&view.id,
+		Release::Built {
+			digest: "sha256:a".to_owned(),
+			size_bytes: 1,
+			entry: "dist/main.mjs".to_owned(),
+		},
+	);
+	let releases = harness.app().releases().await.unwrap();
+	assert_eq!(releases[0].status, "active");
+	assert_eq!(harness.state().generation, 1);
+
+	// A repeated notice does not activate again.
+	harness.app().release_built(&view.id).await.unwrap();
+	assert_eq!(harness.state().generation, 1);
+}
+
+#[tokio::test]
+async fn the_twenty_first_release_drops_the_oldest_inactive_one() {
+	let harness = Harness::new();
+	harness.app().create(ConfigInput::default()).await.unwrap();
+	let mut ids = Vec::new();
+	for index in 0..MAX_RELEASES {
+		ids.push(harness.deploy(&format!("r{index}"), true).await);
+	}
+	assert_eq!(harness.state().releases.len(), MAX_RELEASES);
+	// Roll back to the oldest, so it is the active one.
+	harness.app().activate(&ids[0]).await.unwrap();
+
+	let newest = harness.app().deploy(source("one-more")).await.unwrap();
+	let kept: Vec<String> = harness
+		.state()
+		.releases
+		.iter()
+		.map(|record| record.id.clone())
+		.collect();
+	assert_eq!(kept.len(), MAX_RELEASES);
+	assert!(kept.contains(&ids[0]), "the active release stays");
+	assert!(!kept.contains(&ids[1]), "the oldest inactive one goes");
+	assert!(kept.contains(&ids[2]));
+	assert_eq!(kept.last(), Some(&newest.id));
+	assert!(harness
+		.releases
+		.calls()
+		.contains(&format!("destroy acme {}", ids[1])));
+}
+
+#[tokio::test]
+async fn activate_raises_the_generation_even_for_an_older_release() {
+	let harness = Harness::new();
+	harness.app().create(ConfigInput::default()).await.unwrap();
+	let first = harness.deploy("first", true).await;
+	let second = harness.deploy("second", true).await;
+	assert_eq!(harness.state().generation, 2);
+	assert_eq!(
+		harness.state().active_release.as_deref(),
+		Some(second.as_str())
+	);
+
+	let view = harness.app().activate(&first).await.unwrap();
+	assert_eq!(view.status, "active");
+	assert_eq!(
+		harness.state().active_release.as_deref(),
+		Some(first.as_str())
+	);
+	assert_eq!(harness.state().generation, 3);
+
+	// Activating the release that already serves still replaces the nodes.
+	harness.app().activate(&first).await.unwrap();
+	assert_eq!(harness.state().generation, 4);
+
+	// The same source deployed again is activated without a build.
+	let builds = harness.releases.calls().len();
+	let view = harness.app().deploy(source("second")).await.unwrap();
+	assert_eq!((view.id, view.status.as_str()), (second, "active"));
+	assert_eq!(harness.releases.calls().len(), builds);
+	assert_eq!(harness.state().generation, 5);
+}
+
+#[tokio::test]
+async fn promotion_adopts_the_digest_without_a_build() {
+	let harness = Harness::new();
+	harness.app().create(ConfigInput::default()).await.unwrap();
+	harness.releases.set(
+		"acme-staging",
+		"0123456789abcdef",
+		Release::Built {
+			digest: "sha256:staging".to_owned(),
+			size_bytes: 99,
+			entry: "dist/main.mjs".to_owned(),
+		},
+	);
+	harness
+		.releases
+		.set("acme-staging", "fedcba9876543210", Release::Building);
+	let from = |release: &str| Deploy {
+		source: None,
+		from: Some(DeployFrom {
+			app: "acme-staging".to_owned(),
+			release: release.to_owned(),
+		}),
+	};
+
+	let view = harness
+		.app()
+		.deploy(from("0123456789abcdef"))
+		.await
+		.unwrap();
+	assert_eq!(view.id, "0123456789abcdef");
+	assert_eq!(view.status, "active");
+	assert_eq!(view.size_bytes, Some(99));
+	assert_eq!(
+		harness.releases.calls(),
+		["adopt acme 0123456789abcdef sha256:staging"]
+	);
+	let resolved = harness.app().resolve().unwrap();
+	assert_eq!(resolved.digest, "sha256:staging");
+	assert_eq!(resolved.generation, 1);
+
+	let error = harness
+		.app()
+		.deploy(from("fedcba9876543210"))
+		.await
+		.unwrap_err();
+	assert_eq!(error_code(&error), "user.release_not_built");
+	let error = harness
+		.app()
+		.deploy(from("0000000000000000"))
+		.await
+		.unwrap_err();
+	assert_eq!(error_code(&error), "user.release_not_found");
+	let error = harness.app().deploy(Deploy::default()).await.unwrap_err();
+	assert_eq!(error_code(&error), "user.invalid_deploy");
+}
+
+#[tokio::test]
+async fn a_changed_max_actors_per_node_puts_the_pool_and_swaps_the_nodes() {
+	let harness = Harness::new();
+	harness.app().create(ConfigInput::default()).await.unwrap();
+	harness.deploy("a", true).await;
+	assert_eq!(harness.state().generation, 1);
+
+	let app = harness
+		.app()
+		.update(scaling(|scaling| scaling.max_actors_per_node = Some(10)))
+		.await
+		.unwrap();
+	assert_eq!(app.config.scaling.max_actors_per_node, 10);
+	assert_eq!(app.config.scaling.max_nodes, 8, "the rest is kept");
+	let pools = harness.engine.pools.lock().unwrap().clone();
+	assert_eq!(pools.len(), 2);
+	assert_eq!((pools[1].slots_per_node, pools[1].headroom_slots), (10, 3));
+	assert_eq!(pools[1].desired_nodes, pools[0].desired_nodes);
+	// A connected node keeps its old slots, so the nodes are replaced.
+	assert_eq!(app.generation, 2);
+
+	// Other scaling changes put the pool and leave the nodes.
+	let app = harness
+		.app()
+		.update(scaling(|scaling| scaling.min_nodes = Some(1)))
+		.await
+		.unwrap();
+	assert_eq!(harness.engine.pools.lock().unwrap().len(), 3);
+	assert_eq!(app.generation, 2);
+
+	// A changed env or VM replaces the nodes without touching the pool.
+	let app = harness.app().update(env(&[("A", "1")])).await.unwrap();
+	assert_eq!(app.generation, 3);
+	let app = harness
+		.app()
+		.update(ConfigInput {
+			vm: Some(VmInput {
+				memory_mb: None,
+				network: Some(Network::Allow),
+			}),
+			..ConfigInput::default()
+		})
+		.await
+		.unwrap();
+	assert_eq!(app.generation, 4);
+	assert_eq!(app.config.env["A"], "1");
+	assert_eq!(harness.engine.pools.lock().unwrap().len(), 3);
+
+	// The same values again change nothing.
+	let app = harness.app().update(env(&[("A", "1")])).await.unwrap();
+	assert_eq!(app.generation, 4);
+}
+
+#[tokio::test]
+async fn an_actor_token_grants_the_gateway_of_one_actor() {
+	let harness = Harness::new();
+	harness.app().create(ConfigInput::default()).await.unwrap();
+	let input = |ttl_seconds| ActorTokenInput {
+		actor: ActorRef {
+			name: "chat".to_owned(),
+			key: vec!["room-1".to_owned()],
+		},
+		ttl_seconds,
+	};
+
+	let token = harness.app().actor_token(input(None)).await.unwrap();
+	assert_eq!(token.token, "token");
+	assert_eq!(token.actor_id, "id-of-chat-room-1");
+	assert_eq!(token.namespace, "dynamic-app-acme");
+	assert_eq!(token.expires_at, 1_000_000 + 900_000);
+	assert_eq!(
+		harness.engine.tokens.lock().unwrap()[0],
+		TokenRequest {
+			namespace: "dynamic-app-acme".to_owned(),
+			duration: 900,
+			grants: vec![Grant::new(
+				"actor_gateway",
+				GrantTarget::Id("id-of-chat-room-1".to_owned()),
+				&["read"]
+			)],
+		}
+	);
+
+	harness
+		.app()
+		.actor_token(input(Some(86_400)))
+		.await
+		.unwrap();
+	for ttl in [0, 86_401] {
+		let error = harness
+			.app()
+			.actor_token(input(Some(ttl)))
+			.await
+			.unwrap_err();
+		assert_eq!(error_code(&error), "user.invalid_ttl");
+	}
+}
+
+#[tokio::test]
+async fn status_and_resolve_follow_the_active_release() {
+	let harness = Harness::new();
+	harness
+		.app()
+		.create(env(&[("LOG_LEVEL", "info")]))
+		.await
+		.unwrap();
+	assert_eq!(harness.app().status().await.unwrap().state, "empty");
+	assert_eq!(
+		error_code(&harness.app().resolve().unwrap_err()),
+		"user.no_active_release"
+	);
+
+	let id = harness.deploy("a", true).await;
+	let status = harness.app().status().await.unwrap();
+	assert_eq!(status.state, "idle");
+	assert_eq!(status.active_release.as_deref(), Some(id.as_str()));
+	assert_eq!(status.actors, 7);
+	let resolved = harness.app().resolve().unwrap();
+	assert_eq!(resolved.release, id);
+	assert_eq!(resolved.digest, "sha256:a");
+	assert_eq!(resolved.entry, "dist/main.mjs");
+	assert_eq!(resolved.env["LOG_LEVEL"], "info");
+}
+
+#[tokio::test]
+async fn delete_removes_the_releases_and_the_namespace() {
+	let harness = Harness::new();
+	harness.app().create(ConfigInput::default()).await.unwrap();
+	let id = harness.deploy("a", true).await;
+
+	harness.app().delete().await.unwrap();
+	assert!(harness
+		.releases
+		.calls()
+		.contains(&format!("destroy acme {id}")));
+	assert_eq!(
+		harness.engine.calls().last().unwrap(),
+		"delete_namespace dynamic-app-acme"
+	);
+	assert_eq!(
+		error_code(&harness.app().get().unwrap_err()),
+		"user.app_not_found"
+	);
+}
+
+#[test]
+fn actions_decode_from_the_arguments_clients_send() {
+	fn decode<T: serde::de::DeserializeOwned>(args: Value) -> T {
+		rivetkit::action::decode_positional(&rivetkit::action::encode_positional(&args).unwrap())
+			.unwrap()
+	}
+
+	// An empty config is not an empty `env`: an update with it changes nothing.
+	let create: Create = decode(json!([{}]));
+	assert_eq!(create.0, ConfigInput::default());
+	let update: Update = decode(json!([{ "env": { "A": "1" } }]));
+	assert_eq!(update.0.env.unwrap()["A"], "1");
+	let update: Update = decode(json!([{
+		"env": { "A": "1" },
+		"vm": { "network": "allow" },
+		"scaling": { "minNodes": 1 },
+	}]));
+	assert_eq!(update.0.vm.unwrap().network, Some(Network::Allow));
+	assert_eq!(update.0.scaling.unwrap().min_nodes, Some(1));
+
+	let deploy: Deploy = decode(json!([{ "source": { "index.ts": "export {}" } }]));
+	assert!(deploy.source.unwrap().contains_key("index.ts"));
+	let deploy: Deploy = decode(json!([{ "from": { "app": "a", "release": "r" } }]));
+	assert_eq!(deploy.from.unwrap().release, "r");
+
+	let activate: Activate = decode(json!([{ "id": "r" }]));
+	assert_eq!(activate.id, "r");
+	let token: ActorTokenInput = decode(json!([{
+		"actor": { "name": "chat", "key": ["room-1"] },
+		"ttlSeconds": 60,
+	}]));
+	assert_eq!(token.ttl_seconds, Some(60));
+	let built: ReleaseBuilt = decode(json!([{ "releaseId": "r" }]));
+	assert_eq!(built.release_id, "r");
+	decode::<Get>(json!([{}]));
+	decode::<Status>(json!([{}]));
+}

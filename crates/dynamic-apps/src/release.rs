@@ -928,11 +928,11 @@ impl Actor for ReleaseActor {
 			code: "build_interrupted".to_owned(),
 			message: "the build was interrupted; deploy again".to_owned(),
 		};
-		ctx.set_state(failed.clone());
+		ctx.set_state(failed);
 		let (app_id, release_id) = key_parts(&ctx)?;
 		let task_ctx = ctx.clone();
 		ctx.wait_until(async move {
-			notify_app(&task_ctx, &app_id, &release_id, &failed).await;
+			notify_app(&task_ctx, &app_id, &release_id).await;
 		});
 		Ok(())
 	}
@@ -952,8 +952,9 @@ fn key_parts(ctx: &Ctx<ReleaseActor>) -> Result<(String, String)> {
 
 /// Tells the app actor how the build ended. The app shows `building` until
 /// this arrives, so it is tried more than once.
-async fn notify_app(ctx: &Ctx<ReleaseActor>, app_id: &str, release_id: &str, release: &Release) {
-	let input = json!({ "releaseId": release_id, "release": release });
+async fn notify_app(ctx: &Ctx<ReleaseActor>, app_id: &str, release_id: &str) {
+	// The app reads how the build ended from this actor.
+	let input = json!({ "releaseId": release_id });
 	for attempt in 1..=3 {
 		let sent = match ctx.client().and_then(|client| {
 			client.get(APP_ACTOR, vec![app_id.to_owned()], GetOptions::default())
@@ -1029,8 +1030,8 @@ impl Handles<Build> for ReleaseActor {
 						message: format!("{error:#}"),
 					},
 				};
-				task_ctx.set_state(built.clone());
-				notify_app(&task_ctx, &app_id, &release_id, &built).await;
+				task_ctx.set_state(built);
+				notify_app(&task_ctx, &app_id, &release_id).await;
 			});
 			Ok(release)
 		})
