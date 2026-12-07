@@ -6,7 +6,9 @@
 
 mod engine;
 mod error;
+mod logs;
 mod names;
+mod sql;
 
 use std::sync::{Arc, OnceLock};
 
@@ -14,17 +16,20 @@ use anyhow::Result;
 use async_trait::async_trait;
 use axum::Router;
 use futures_util::stream::BoxStream;
-use rivetkit::Registry;
+use rivetkit::{ActorConfig, Registry};
 use rivetkit_client::Client;
 
 pub use engine::{
 	DesiredNodesConfig, Engine, EngineClient, EngineError, Grant, GrantTarget, Pool, PoolConfig,
 	PoolNode, PoolStats, TokenRequest,
 };
+pub use logs::{LogBatch, LogEntry, LogRow, LogsActor};
 pub use names::{namespace, validate_app_id, APP_ACTOR, LOGS_ACTOR, POOL, RELEASE_ACTOR};
 
+const MESSAGE_BYTES: u32 = 1024 * 1024;
+
 /// The names of the actors `register` adds.
-pub const ACTOR_NAMES: &[&str] = &[];
+pub const ACTOR_NAMES: &[&str] = &[LOGS_ACTOR];
 
 #[derive(Clone)]
 pub struct DynamicAppsConfig {
@@ -104,7 +109,17 @@ pub async fn append_logs(client: &Client, batch: serde_json::Value) -> Result<()
 }
 
 /// Adds the Dynamic Apps actors to a service registry.
-pub fn register(_registry: &mut Registry) {}
+pub fn register(registry: &mut Registry) {
+	registry.register_actor_with::<LogsActor>(
+		LOGS_ACTOR,
+		ActorConfig {
+			has_database: true,
+			// One batch can carry a VM's whole burst of output.
+			max_incoming_message_size: MESSAGE_BYTES,
+			..ActorConfig::default()
+		},
+	);
+}
 
 /// Returns the Dynamic Apps routes, to be nested at `/dynamic-apps/v1`. The
 /// first call also gives this process's Dynamic Apps actors their config.

@@ -18,9 +18,10 @@ rivetkit-client.workspace = true
 rivet-error.workspace = true
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-tokio = { version = "1", features = ["time"] }
+tokio = { version = "1", features = ["sync", "time"] }
 tracing = "0.1"
 urlencoding = "2"
 
 [dev-dependencies]
+rusqlite = { version = "0.43", features = ["bundled", "fallible_uint"] }
 tokio = { version = "1", features = ["macros", "net", "rt-multi-thread"] }

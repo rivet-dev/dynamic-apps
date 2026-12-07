@@ -6,8 +6,12 @@
 		"node": ">=22.0.0"
 	},
 	"scripts": {
+		"build": "pnpm -r --if-present build",
+		"check-types": "pnpm -r --if-present check-types",
 		"lint": "pnpm biome check .",
-		"fmt": "pnpm biome check --write --diagnostic-level=error ."
+		"fmt": "pnpm biome check --write --diagnostic-level=error .",
+		"test": "pnpm -r --if-present test",
+		"test:e2e": "pnpm --filter @rivet-dev/dynamic-apps-e2e e2e"
 	},
 	"devDependencies": {
 		"@biomejs/biome": "2.4.10",
