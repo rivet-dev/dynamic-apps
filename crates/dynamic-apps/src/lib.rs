@@ -11,6 +11,7 @@ mod logs;
 mod names;
 mod nodes;
 mod release;
+mod routes;
 mod sql;
 mod vms;
 
@@ -52,6 +53,9 @@ pub struct DynamicAppsConfig {
 	pub services_url: String,
 	/// Where a VM downloads a built release: `<artifact_url_base>/<digest>`.
 	pub artifact_url_base: String,
+	/// The namespace and pool the Dynamic Apps actors of Services run in.
+	pub services_namespace: String,
+	pub services_pool: String,
 	pub stateless: Arc<dyn StatelessHttp>,
 }
 
@@ -90,8 +94,6 @@ pub trait StatelessHttp: Send + Sync + 'static {
 /// `dynamic_apps_router`.
 pub(crate) struct Shared {
 	pub(crate) config: DynamicAppsConfig,
-	#[allow(dead_code)]
-	pub(crate) client: Client,
 	pub(crate) engine: Arc<dyn Engine>,
 }
 
@@ -152,14 +154,25 @@ pub fn register(registry: &mut Registry) {
 /// Returns the Dynamic Apps routes, to be nested at `/dynamic-apps/v1`. The
 /// first call also gives this process's Dynamic Apps actors their config.
 pub fn dynamic_apps_router(client: Client, config: DynamicAppsConfig) -> Router {
-	let engine = Arc::new(EngineClient::new(
+	let engine: Arc<dyn Engine> = Arc::new(EngineClient::new(
 		config.engine_endpoint.clone(),
 		config.engine_token.clone(),
 	));
-	let _ = SHARED.set(Arc::new(Shared {
-		config,
-		client,
-		engine,
-	}));
-	Router::new()
+	let routes = Arc::new(routes::Routes {
+		apps: Arc::new(routes::ClientApps {
+			client,
+			engine_endpoint: config.engine_endpoint.clone(),
+			services_namespace: config.services_namespace.clone(),
+			services_pool: config.services_pool.clone(),
+		}),
+		engine: engine.clone(),
+		stateless: config.stateless.clone(),
+		engine_endpoint: config.engine_endpoint.clone(),
+		artifact_url_base: config.artifact_url_base.clone(),
+		now_ms: Arc::new(app::now_ms),
+		resolved: Default::default(),
+		tokens: Default::default(),
+	});
+	let _ = SHARED.set(Arc::new(Shared { config, engine }));
+	routes::router(routes)
 }

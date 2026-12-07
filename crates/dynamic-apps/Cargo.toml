@@ -31,5 +31,6 @@ urlencoding = "2"
 
 [dev-dependencies]
 tar = "0.4"
+tower = { version = "0.5", features = ["util"] }
 rusqlite = { version = "0.43", features = ["bundled", "fallible_uint"] }
 tokio = { version = "1", features = ["macros", "net", "rt-multi-thread"] }
