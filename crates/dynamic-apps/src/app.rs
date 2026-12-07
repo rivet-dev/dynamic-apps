@@ -19,7 +19,7 @@ use crate::engine::{
 };
 use crate::error::user_error;
 use crate::names::{namespace, validate_app_id, LOGS_ACTOR, RELEASE_ACTOR};
-use crate::nodes::{vm_key, Node, NodeState};
+use crate::nodes::{vm_key, Asked, Backoff, Node, NodeState, SetDesiredNodes};
 use crate::release::{
 	compute_release_id, source_bytes, validate_source, FileContent, Release, SourceFiles,
 };
@@ -218,6 +218,14 @@ pub struct AppState {
 	/// The secret in the pool's desired nodes URL.
 	pub desired_nodes_key: String,
 	pub nodes: Vec<Node>,
+	/// The boot delay of each release whose nodes failed.
+	pub backoff: BTreeMap<String, Backoff>,
+	/// What the Engine last asked for, until a step acts on it.
+	pub asked: Option<Asked>,
+	/// When the nodes' leases were last renewed.
+	pub renewed_ms: i64,
+	/// When the next step is scheduled.
+	pub tick_at_ms: Option<i64>,
 }
 
 impl AppState {
@@ -472,6 +480,10 @@ pub(crate) struct Deps {
 	pub(crate) releases: Arc<dyn Releases>,
 	/// Where the Engine reaches Services.
 	pub(crate) services_url: String,
+	/// Where a node reaches the Engine.
+	pub(crate) engine_endpoint: String,
+	/// Where a VM downloads a built release: `<artifact_url_base>/<digest>`.
+	pub(crate) artifact_url_base: String,
 	pub(crate) now_ms: Arc<dyn Fn() -> i64 + Send + Sync>,
 }
 
@@ -483,6 +495,8 @@ pub(crate) struct App<'a> {
 	/// Held by every action that changes the config or the releases, so they
 	/// run one at a time.
 	pub(crate) change: &'a tokio::sync::Mutex<()>,
+	/// Held by a step of node work, so two never run at once.
+	pub(crate) stepping: &'a tokio::sync::Mutex<()>,
 }
 
 /// What `deploy` takes: the app's files, or a built release of another app.
@@ -518,16 +532,16 @@ pub struct ActorRef {
 }
 
 impl App<'_> {
-	fn now(&self) -> i64 {
+	pub(crate) fn now(&self) -> i64 {
 		(self.deps.now_ms)()
 	}
 
-	fn namespace(&self) -> String {
+	pub(crate) fn namespace(&self) -> String {
 		namespace(self.app_id)
 	}
 
 	/// Changes the state and returns what `change` returns.
-	fn change_state<R>(&self, change: impl FnOnce(&mut AppState) -> R) -> R {
+	pub(crate) fn change_state<R>(&self, change: impl FnOnce(&mut AppState) -> R) -> R {
 		let mut change = Some(change);
 		let mut out = None;
 		self.store.change(&mut |state| {
@@ -539,7 +553,7 @@ impl App<'_> {
 	}
 
 	/// The state of an app that `create` made.
-	fn created(&self) -> Result<AppState> {
+	pub(crate) fn created(&self) -> Result<AppState> {
 		let state = self.store.get();
 		if state.created_at_ms.is_none() {
 			return Err(user_error(
@@ -961,6 +975,7 @@ type BoxFuture<T> = Pin<Box<dyn Future<Output = Result<T>> + Send>>;
 
 pub struct AppActor {
 	change: tokio::sync::Mutex<()>,
+	stepping: tokio::sync::Mutex<()>,
 }
 
 struct CtxStore(Ctx<AppActor>);
@@ -997,6 +1012,8 @@ impl Parts {
 				vms: Arc::new(ClientVms(client.clone())),
 				releases: Arc::new(ClientReleases(client)),
 				services_url: shared.config.services_url.clone(),
+				engine_endpoint: shared.config.engine_endpoint.clone(),
+				artifact_url_base: shared.config.artifact_url_base.clone(),
 				now_ms: Arc::new(now_ms),
 			},
 			store: CtxStore(ctx.clone()),
@@ -1009,6 +1026,7 @@ impl Parts {
 			deps: &self.deps,
 			store: &self.store,
 			change: &actor.change,
+			stepping: &actor.stepping,
 		}
 	}
 }
@@ -1123,6 +1141,21 @@ impl Action for ReleaseBuilt {
 	const NAME: &'static str = "releaseBuilt";
 }
 
+impl Action for SetDesiredNodes {
+	type Output = ();
+	const NAME: &'static str = "setDesiredNodes";
+}
+
+/// The scheduled step of node work.
+#[derive(Debug, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Tick {}
+
+impl Action for Tick {
+	type Output = ();
+	const NAME: &'static str = "tick";
+}
+
 #[async_trait]
 impl Actor for AppActor {
 	type State = AppState;
@@ -1139,6 +1172,8 @@ impl Actor for AppActor {
 		Status,
 		Resolve,
 		ReleaseBuilt,
+		SetDesiredNodes,
+		Tick,
 	);
 	type Events = ();
 	type Queue = ();
@@ -1153,7 +1188,45 @@ impl Actor for AppActor {
 	async fn create(_ctx: &Ctx<Self>) -> Result<Self> {
 		Ok(Self {
 			change: tokio::sync::Mutex::new(()),
+			stepping: tokio::sync::Mutex::new(()),
 		})
+	}
+}
+
+impl AppActor {
+	/// Does the node work that is due and schedules the next step.
+	async fn step(&self, ctx: &Ctx<Self>) {
+		let next = match Parts::new(ctx) {
+			Ok(parts) => parts.app(self).step().await,
+			Err(error) => {
+				tracing::warn!(?error, "the app's nodes were not stepped");
+				return;
+			}
+		};
+		let Some(at) = next else {
+			return;
+		};
+		// One tick is enough: a later one is left, an earlier one is added.
+		let pending = ctx.state().tick_at_ms;
+		if pending.is_some_and(|pending| pending > now_ms() && pending <= at) {
+			return;
+		}
+		ctx.state_mut().tick_at_ms = Some(at);
+		if let Err(error) = ctx.schedule().at(at, Tick::NAME, &[]).await {
+			tracing::warn!(?error, "the app's next step was not scheduled");
+			ctx.state_mut().tick_at_ms = None;
+		}
+	}
+
+	/// Starts a step that outlives the action that caused it.
+	fn step_soon(self: &Arc<Self>, ctx: &Ctx<Self>) {
+		let (actor, task_ctx) = (self.clone(), ctx.clone());
+		// The actor must not sleep while a VM is being started.
+		let awake = ctx.keep_awake_region();
+		ctx.wait_until(async move {
+			let _awake = awake;
+			actor.step(&task_ctx).await;
+		});
 	}
 }
 
@@ -1161,7 +1234,11 @@ impl Handles<Create> for AppActor {
 	type Future = BoxFuture<AppView>;
 
 	fn handle(self: Arc<Self>, ctx: Ctx<Self>, action: Create) -> Self::Future {
-		Box::pin(async move { Parts::new(&ctx)?.app(&self).create(action.0).await })
+		Box::pin(async move {
+			let app = Parts::new(&ctx)?.app(&self).create(action.0).await?;
+			self.step_soon(&ctx);
+			Ok(app)
+		})
 	}
 }
 
@@ -1169,7 +1246,11 @@ impl Handles<Update> for AppActor {
 	type Future = BoxFuture<AppView>;
 
 	fn handle(self: Arc<Self>, ctx: Ctx<Self>, action: Update) -> Self::Future {
-		Box::pin(async move { Parts::new(&ctx)?.app(&self).update(action.0).await })
+		Box::pin(async move {
+			let app = Parts::new(&ctx)?.app(&self).update(action.0).await?;
+			self.step_soon(&ctx);
+			Ok(app)
+		})
 	}
 }
 
@@ -1212,7 +1293,11 @@ impl Handles<Deploy> for AppActor {
 	type Future = BoxFuture<ReleaseView>;
 
 	fn handle(self: Arc<Self>, ctx: Ctx<Self>, action: Deploy) -> Self::Future {
-		Box::pin(async move { Parts::new(&ctx)?.app(&self).deploy(action).await })
+		Box::pin(async move {
+			let release = Parts::new(&ctx)?.app(&self).deploy(action).await?;
+			self.step_soon(&ctx);
+			Ok(release)
+		})
 	}
 }
 
@@ -1228,7 +1313,11 @@ impl Handles<Activate> for AppActor {
 	type Future = BoxFuture<ReleaseView>;
 
 	fn handle(self: Arc<Self>, ctx: Ctx<Self>, action: Activate) -> Self::Future {
-		Box::pin(async move { Parts::new(&ctx)?.app(&self).activate(&action.id).await })
+		Box::pin(async move {
+			let release = Parts::new(&ctx)?.app(&self).activate(&action.id).await?;
+			self.step_soon(&ctx);
+			Ok(release)
+		})
 	}
 }
 
@@ -1264,11 +1353,39 @@ impl Handles<ReleaseBuilt> for AppActor {
 			Parts::new(&ctx)?
 				.app(&self)
 				.release_built(&action.release_id)
-				.await
+				.await?;
+			self.step_soon(&ctx);
+			Ok(())
+		})
+	}
+}
+
+impl Handles<SetDesiredNodes> for AppActor {
+	type Future = BoxFuture<()>;
+
+	fn handle(self: Arc<Self>, ctx: Ctx<Self>, action: SetDesiredNodes) -> Self::Future {
+		Box::pin(async move {
+			Parts::new(&ctx)?.app(&self).set_desired_nodes(action)?;
+			// The Engine gets its answer once the request is recorded, not
+			// when the nodes it asks for are up.
+			self.step_soon(&ctx);
+			Ok(())
+		})
+	}
+}
+
+impl Handles<Tick> for AppActor {
+	type Future = BoxFuture<()>;
+
+	fn handle(self: Arc<Self>, ctx: Ctx<Self>, _action: Tick) -> Self::Future {
+		Box::pin(async move {
+			ctx.state_mut().tick_at_ms = None;
+			self.step(&ctx).await;
+			Ok(())
 		})
 	}
 }
 
 #[cfg(test)]
 #[path = "../tests/unit/app.rs"]
-mod tests;
+pub(crate) mod tests;

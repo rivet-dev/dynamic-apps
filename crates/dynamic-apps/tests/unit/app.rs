@@ -166,19 +166,39 @@ impl Releases for StubReleases {
 	}
 }
 
+/// One call to a VM actor.
+#[derive(Debug, Clone)]
+pub(crate) struct VmCall {
+	pub(crate) key: Vec<String>,
+	/// The config the VM is created with when it does not exist.
+	pub(crate) config: Option<Value>,
+	pub(crate) action: String,
+	pub(crate) input: Value,
+}
+
 /// VMs that record every call and answer each from `answer`.
 pub(crate) struct StubVms {
-	pub(crate) calls: Mutex<Vec<(Vec<String>, String, Value)>>,
+	pub(crate) calls: Mutex<Vec<VmCall>>,
 	#[allow(clippy::type_complexity)]
-	pub(crate) answer: Box<dyn Fn(&[String], &str, &Value) -> Result<Value> + Send + Sync>,
+	pub(crate) answer: Box<dyn Fn(&VmCall) -> Result<Value> + Send + Sync>,
 }
 
 impl Default for StubVms {
 	fn default() -> Self {
+		Self::new(|_| Ok(json!({})))
+	}
+}
+
+impl StubVms {
+	pub(crate) fn new(answer: impl Fn(&VmCall) -> Result<Value> + Send + Sync + 'static) -> Self {
 		Self {
 			calls: Mutex::new(Vec::new()),
-			answer: Box::new(|_, _, _| Ok(json!({}))),
+			answer: Box::new(answer),
 		}
+	}
+
+	pub(crate) fn calls(&self) -> Vec<VmCall> {
+		self.calls.lock().unwrap().clone()
 	}
 }
 
@@ -187,15 +207,18 @@ impl Vms for StubVms {
 	async fn call(
 		&self,
 		key: &[String],
-		_config: Option<&Value>,
+		config: Option<&Value>,
 		action: &str,
 		input: Value,
 	) -> Result<Value> {
-		let answer = (self.answer)(key, action, &input);
-		self.calls
-			.lock()
-			.unwrap()
-			.push((key.to_vec(), action.to_owned(), input));
+		let call = VmCall {
+			key: key.to_vec(),
+			config: config.cloned(),
+			action: action.to_owned(),
+			input,
+		};
+		let answer = (self.answer)(&call);
+		self.calls.lock().unwrap().push(call);
 		answer
 	}
 }
@@ -216,13 +239,12 @@ impl Store for MemStore {
 pub(crate) struct Harness {
 	pub(crate) engine: Arc<StubEngine>,
 	pub(crate) releases: Arc<StubReleases>,
-	#[allow(dead_code)]
 	pub(crate) vms: Arc<StubVms>,
-	#[allow(dead_code)]
 	pub(crate) clock: Arc<AtomicI64>,
 	pub(crate) deps: Deps,
 	pub(crate) store: MemStore,
 	change: tokio::sync::Mutex<()>,
+	stepping: tokio::sync::Mutex<()>,
 }
 
 impl Harness {
@@ -242,6 +264,8 @@ impl Harness {
 				vms: vms.clone(),
 				releases: releases.clone(),
 				services_url: "http://services.test/".to_owned(),
+				engine_endpoint: "http://engine.test:6420".to_owned(),
+				artifact_url_base: "http://services.test/agentos/v1/temp-artifacts".to_owned(),
 				now_ms: Arc::new(move || now.load(Ordering::SeqCst)),
 			},
 			engine,
@@ -250,6 +274,7 @@ impl Harness {
 			clock,
 			store: MemStore(Mutex::new(AppState::default())),
 			change: tokio::sync::Mutex::new(()),
+			stepping: tokio::sync::Mutex::new(()),
 		}
 	}
 
@@ -259,6 +284,7 @@ impl Harness {
 			deps: &self.deps,
 			store: &self.store,
 			change: &self.change,
+			stepping: &self.stepping,
 		}
 	}
 

@@ -33,7 +33,7 @@ pub use engine::{
 };
 pub use logs::{LogBatch, LogEntry, LogRow, LogsActor};
 pub use names::{namespace, validate_app_id, APP_ACTOR, LOGS_ACTOR, POOL, RELEASE_ACTOR};
-pub use nodes::{Node, NodeState};
+pub use nodes::{Node, NodeState, SetDesiredNodes};
 pub use release::{FileContent, Release, ReleaseActor, SourceFiles};
 
 const MESSAGE_BYTES: u32 = 1024 * 1024;
