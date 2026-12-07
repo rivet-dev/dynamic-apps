@@ -22,6 +22,8 @@ export interface Stack {
 	token: string;
 	servicesUrl: string;
 	port: number;
+	/** Packages a build installs from a tarball URL and not from npm. */
+	npmOverrides: Record<string, string>;
 }
 
 const MARKER = "DYNAMIC_APPS_E2E_STACK";
@@ -34,6 +36,7 @@ export function describeStack(dir: string): Stack {
 		token: "e2e-admin-token",
 		servicesUrl: `http://127.0.0.1:${port + 2}`,
 		port,
+		npmOverrides: {},
 	};
 }
 
@@ -173,6 +176,7 @@ export async function startServices(
 			XDG_CACHE_HOME: cache,
 			// VMs leave their temporary files here, and the stack's folder is deleted.
 			TMPDIR: tmp,
+			DYNAMIC_APPS_NPM_OVERRIDES: JSON.stringify(stack.npmOverrides),
 			...env,
 		},
 	);

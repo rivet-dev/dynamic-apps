@@ -8,20 +8,27 @@ repository.workspace = true
 description = "Dynamic Apps actors and routes for Rivet Services"
 
 [dependencies]
+agentos-vfs-core.workspace = true
 anyhow = "1"
 async-trait = "0.1"
 axum = "0.8"
+base64 = "0.22"
+flate2 = "1"
 futures-util = "0.3"
+hex = "0.4"
 reqwest = { version = "0.12", default-features = false, features = ["json"] }
 rivetkit.workspace = true
 rivetkit-client.workspace = true
 rivet-error.workspace = true
 serde = { version = "1", features = ["derive"] }
+serde_bytes = "0.11"
 serde_json = "1"
-tokio = { version = "1", features = ["sync", "time"] }
+sha2 = "0.10"
+tokio = { version = "1", features = ["rt", "sync", "time"] }
 tracing = "0.1"
 urlencoding = "2"
 
 [dev-dependencies]
+tar = "0.4"
 rusqlite = { version = "0.43", features = ["bundled", "fallible_uint"] }
 tokio = { version = "1", features = ["macros", "net", "rt-multi-thread"] }

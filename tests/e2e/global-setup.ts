@@ -15,6 +15,7 @@ import {
 	startEngine,
 	startServices,
 } from "./stack.ts";
+import { serveTarballs } from "./tarballs.ts";
 
 declare module "vitest" {
 	export interface ProvidedContext {
@@ -27,8 +28,10 @@ export default async function setup(project: TestProject) {
 	const stack = describeStack(dir);
 	// A run that was killed leaves its processes on the same ports.
 	killStack(stack.port);
+	let closeTarballs = () => {};
 	const stop = () => {
 		killStack(stack.port);
+		closeTarballs();
 		// The logs outlive the stack's folder, for a failed run.
 		const logs = join(import.meta.dirname, ".logs");
 		mkdirSync(logs, { recursive: true });
@@ -44,6 +47,9 @@ export default async function setup(project: TestProject) {
 		}
 	};
 	try {
+		const tarballs = await serveTarballs(join(dir, "tarballs"), stack.port + 3);
+		closeTarballs = tarballs.close;
+		stack.npmOverrides = tarballs.overrides;
 		await startEngine(stack);
 		await startServices(stack);
 	} catch (error) {

@@ -8,7 +8,9 @@ mod engine;
 mod error;
 mod logs;
 mod names;
+mod release;
 mod sql;
+mod vms;
 
 use std::sync::{Arc, OnceLock};
 
@@ -25,11 +27,13 @@ pub use engine::{
 };
 pub use logs::{LogBatch, LogEntry, LogRow, LogsActor};
 pub use names::{namespace, validate_app_id, APP_ACTOR, LOGS_ACTOR, POOL, RELEASE_ACTOR};
+pub use release::{FileContent, Release, ReleaseActor, SourceFiles};
 
 const MESSAGE_BYTES: u32 = 1024 * 1024;
+const SOURCE_MESSAGE_BYTES: u32 = 8 * 1024 * 1024;
 
 /// The names of the actors `register` adds.
-pub const ACTOR_NAMES: &[&str] = &[LOGS_ACTOR];
+pub const ACTOR_NAMES: &[&str] = &[LOGS_ACTOR, RELEASE_ACTOR];
 
 #[derive(Clone)]
 pub struct DynamicAppsConfig {
@@ -110,6 +114,15 @@ pub async fn append_logs(client: &Client, batch: serde_json::Value) -> Result<()
 
 /// Adds the Dynamic Apps actors to a service registry.
 pub fn register(registry: &mut Registry) {
+	registry.register_actor_with::<ReleaseActor>(
+		RELEASE_ACTOR,
+		ActorConfig {
+			has_state: true,
+			// A source is at most 4 MiB, and bytes grow by a third in JSON.
+			max_incoming_message_size: SOURCE_MESSAGE_BYTES,
+			..ActorConfig::default()
+		},
+	);
 	registry.register_actor_with::<LogsActor>(
 		LOGS_ACTOR,
 		ActorConfig {

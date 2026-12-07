@@ -14,3 +14,5 @@ repository = "https://github.com/rivet-dev/dynamic-apps"
 rivetkit = { git = "https://github.com/rivet-dev/rivet", tag = "v3.0.0" }
 rivetkit-client = { git = "https://github.com/rivet-dev/rivet", tag = "v3.0.0" }
 rivet-error = { git = "https://github.com/rivet-dev/rivet", tag = "v3.0.0" }
+# Local only: the package format comes from the agentOS checkout beside this one.
+agentos-vfs-core = { path = "../agentos/crates/vfs-core" }

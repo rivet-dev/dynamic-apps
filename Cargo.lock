@@ -3,6 +3,31 @@
 version = 4
 
 [[package]]
+name = "adler2"
+version = "2.0.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "320119579fcad9c21884f5c4861d16174d0e06250625266f50fe6898340abefa"
+
+[[package]]
+name = "agentos-vfs-core"
+version = "0.0.1"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "base64 0.22.1",
+ "blake3",
+ "memmap2",
+ "rivet-vbare-compiler",
+ "serde",
+ "serde_bare 0.5.0 (registry+https://github.com/rust-lang/crates.io-index)",
+ "serde_json",
+ "tar",
+ "tracing",
+ "vbare 0.0.4",
+ "web-time",
+]
+
+[[package]]
 name = "aho-corasick"
 version = "1.1.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -34,6 +59,12 @@ checksum = "523e5e187fff36fcb8d1d19ccf0ca4ca43ec3d158316057f66dc6f72716bc5ec"
 dependencies = [
  "object",
 ]
+
+[[package]]
+name = "arrayvec"
+version = "0.7.9"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "47a64a0fd06e123e9e3cf3ad01432af17dcab8185e8023edcf184fe696f9675d"
 
 [[package]]
 name = "async-stream"
@@ -210,6 +241,19 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3ded4057c258ba199e2d26386d3af3780957ecaee6c4ef4041c6b4b8b97c0b06"
 
 [[package]]
+name = "blake3"
+version = "1.8.9"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "68fe79e887dd9b3d00ffb29973ff39df3d99b81e6fefbde49636989bd56264d6"
+dependencies = [
+ "arrayvec",
+ "cc",
+ "cfg-if",
+ "constant_time_eq",
+ "cpufeatures 0.3.1",
+]
+
+[[package]]
 name = "block-buffer"
 version = "0.10.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -317,6 +361,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "constant_time_eq"
+version = "0.6.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "144e7f1de087984240b7816d47f698b414979faa6f40839c5b86d6bd47db57b7"
+dependencies = [
+ "rustversion",
+]
+
+[[package]]
 name = "core-foundation"
 version = "0.9.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -364,6 +417,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "5ca28b0ae3115b884660db4118d803791fd6756b6e88f39c0f3f7859060d7566"
 dependencies = [
  "libc",
+]
+
+[[package]]
+name = "crc32fast"
+version = "1.5.6"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "fd9ae8fcb3ea71b0b26338b4ffb13006bb175de8fd07921089a906ce7e5e6945"
+dependencies = [
+ "cfg-if",
 ]
 
 [[package]]
@@ -467,10 +529,31 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7360491ce676a36bf9bb3c56c1aa791658183a54d2744120f27285738d90465a"
 
 [[package]]
+name = "filetime"
+version = "0.2.30"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e1255e7a9f1902190d4c10a75f2f7f495d3d3ce13e9ba26e6c48683a0f4dbed7"
+dependencies = [
+ "cfg-if",
+ "libc",
+]
+
+[[package]]
 name = "find-msvc-tools"
 version = "0.1.17"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f35b0b9b788e7109a8eb0607f5c8a13495edee3ef8e246f60f0664a7cd25b277"
+
+[[package]]
+name = "flate2"
+version = "1.1.11"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "626d4928326b646e70f65ed36fc7cf9f206bdb68a0019ee7c6b4709da4e084c4"
+dependencies = [
+ "crc32fast",
+ "miniz_oxide",
+ "zlib-rs",
+]
 
 [[package]]
 name = "fnv"
@@ -1083,6 +1166,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d26c52dbd32dccf2d10cac7725f8eae5296885fb5703b261f7d0a0739ec807ab"
 
 [[package]]
+name = "linux-raw-sys"
+version = "0.12.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "32a66949e030da00e8c7d4434b251670a91556f4144941d37452769c25d58a53"
+
+[[package]]
 name = "litemap"
 version = "0.8.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1137,6 +1226,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "4566d79b1fa17cb1520b5ec00f8d8865b2121b8e2e27a6ebbac504f45d86eb36"
 
 [[package]]
+name = "memmap2"
+version = "0.9.12"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6b0ca1155a9ecc25aa12e8313a119f32edf0255fea2f44839c4ac0a12b2ac157"
+dependencies = [
+ "libc",
+]
+
+[[package]]
 name = "mime"
 version = "0.3.18"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1150,6 +1248,16 @@ checksum = "f7c44f8e672c00fe5308fa235f821cb4198414e1c77935c1ab6948d3fd78550e"
 dependencies = [
  "mime",
  "unicase",
+]
+
+[[package]]
+name = "miniz_oxide"
+version = "0.9.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b63fbc4a50860e98e7b2aa7804ded1db5cbc3aff9193adaff57a6931bf7c4b4c"
+dependencies = [
+ "adler2",
+ "simd-adler32",
 ]
 
 [[package]]
@@ -1480,7 +1588,7 @@ dependencies = [
  "bitflags",
  "hex",
  "procfs-core",
- "rustix",
+ "rustix 0.38.44",
 ]
 
 [[package]]
@@ -1813,17 +1921,24 @@ dependencies = [
 name = "rivet-dynamic-apps"
 version = "0.0.1"
 dependencies = [
+ "agentos-vfs-core",
  "anyhow",
  "async-trait",
  "axum 0.8.9",
+ "base64 0.22.1",
+ "flate2",
  "futures-util",
+ "hex",
  "reqwest",
  "rivet-error",
  "rivetkit",
  "rivetkit-client",
  "rusqlite",
  "serde",
+ "serde_bytes",
  "serde_json",
+ "sha2",
+ "tar",
  "tokio",
  "tracing",
  "urlencoding",
@@ -1849,7 +1964,7 @@ dependencies = [
  "tracing",
  "urlencoding",
  "uuid",
- "vbare",
+ "vbare 0.2.0",
  "web-time",
 ]
 
@@ -1862,10 +1977,10 @@ dependencies = [
  "hex",
  "rand 0.8.8",
  "serde",
- "serde_bare",
+ "serde_bare 0.5.0 (git+https://github.com/rivet-dev/serde_bare?rev=f63f155db7e0ab989255ee0d6991ff8eb9ebee25)",
  "serde_bytes",
  "utoipa",
- "vbare",
+ "vbare 0.2.0",
  "vbare-compiler",
  "vbare-gen",
 ]
@@ -1913,6 +2028,33 @@ dependencies = [
 ]
 
 [[package]]
+name = "rivet-vbare-compiler"
+version = "0.0.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6486e81acac7e63b432b63132eb55696cd07ab982dee8845768720d099d8f54f"
+dependencies = [
+ "indoc",
+ "prettyplease",
+ "rivet-vbare-gen",
+ "syn 2.0.119",
+]
+
+[[package]]
+name = "rivet-vbare-gen"
+version = "0.0.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "dd4070bf7508533980a812761f8b743cb4747b5e540c3635719e1a9181bd6000"
+dependencies = [
+ "heck",
+ "pest",
+ "pest_derive",
+ "proc-macro2",
+ "quote",
+ "serde",
+ "syn 2.0.119",
+]
+
+[[package]]
 name = "rivetkit"
 version = "3.0.0"
 source = "git+https://github.com/rivet-dev/rivet?tag=v3.0.0#e6a79ed8009311289ad24b198ddef07bcc1007a0"
@@ -1943,9 +2085,9 @@ source = "git+https://github.com/rivet-dev/rivet?tag=v3.0.0#e6a79ed8009311289ad2
 dependencies = [
  "anyhow",
  "serde",
- "serde_bare",
+ "serde_bare 0.5.0 (git+https://github.com/rivet-dev/serde_bare?rev=f63f155db7e0ab989255ee0d6991ff8eb9ebee25)",
  "serde_bytes",
- "vbare",
+ "vbare 0.2.0",
  "vbare-compiler",
 ]
 
@@ -1967,7 +2109,7 @@ dependencies = [
  "rivetkit-shared-types",
  "scc",
  "serde",
- "serde_bare",
+ "serde_bare 0.5.0 (git+https://github.com/rivet-dev/serde_bare?rev=f63f155db7e0ab989255ee0d6991ff8eb9ebee25)",
  "serde_cbor",
  "serde_json",
  "tokio",
@@ -1976,7 +2118,7 @@ dependencies = [
  "tracing-opentelemetry",
  "tungstenite",
  "urlencoding",
- "vbare",
+ "vbare 0.2.0",
 ]
 
 [[package]]
@@ -1987,7 +2129,7 @@ dependencies = [
  "anyhow",
  "serde",
  "serde_bytes",
- "vbare",
+ "vbare 0.2.0",
  "vbare-compiler",
 ]
 
@@ -2030,7 +2172,7 @@ dependencies = [
  "rivetkit-shared-types",
  "scc",
  "serde",
- "serde_bare",
+ "serde_bare 0.5.0 (git+https://github.com/rivet-dev/serde_bare?rev=f63f155db7e0ab989255ee0d6991ff8eb9ebee25)",
  "serde_bytes",
  "serde_json",
  "sha2",
@@ -2044,7 +2186,7 @@ dependencies = [
  "tracing-subscriber",
  "url",
  "uuid",
- "vbare",
+ "vbare 0.2.0",
  "wasm-bindgen",
  "wasm-bindgen-futures",
  "web-time",
@@ -2075,7 +2217,7 @@ dependencies = [
  "anyhow",
  "serde",
  "serde_bytes",
- "vbare",
+ "vbare 0.2.0",
  "vbare-compiler",
 ]
 
@@ -2128,8 +2270,21 @@ dependencies = [
  "bitflags",
  "errno",
  "libc",
- "linux-raw-sys",
+ "linux-raw-sys 0.4.15",
  "windows-sys 0.59.0",
+]
+
+[[package]]
+name = "rustix"
+version = "1.1.6"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e5e76742e5294153d4dde1207dbec5bdd81eef6fabdc0d2118babadabfd858aa"
+dependencies = [
+ "bitflags",
+ "errno",
+ "libc",
+ "linux-raw-sys 0.12.1",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -2265,6 +2420,15 @@ dependencies = [
 [[package]]
 name = "serde_bare"
 version = "0.5.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "51c55386eed0f1ae957b091dc2ca8122f287b60c79c774cbe3d5f2b69fded660"
+dependencies = [
+ "serde",
+]
+
+[[package]]
+name = "serde_bare"
+version = "0.5.0"
 source = "git+https://github.com/rivet-dev/serde_bare?rev=f63f155db7e0ab989255ee0d6991ff8eb9ebee25#f63f155db7e0ab989255ee0d6991ff8eb9ebee25"
 dependencies = [
  "serde",
@@ -2392,6 +2556,12 @@ dependencies = [
  "errno",
  "libc",
 ]
+
+[[package]]
+name = "simd-adler32"
+version = "0.3.10"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3a219298ac11a56ea9a6d2120044824d6f01aeb034955e7af7bc16858527deea"
 
 [[package]]
 name = "simdutf8"
@@ -2533,6 +2703,17 @@ checksum = "8e1d1b10ced5ca923a1fcb8d03e96b8d3268065d724548c0211415ff6ac6bac4"
 dependencies = [
  "core-foundation-sys",
  "libc",
+]
+
+[[package]]
+name = "tar"
+version = "0.4.46"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3f6221d9a6003c78398e3b239969f352578258df48c8eb051caadae0015bc840"
+dependencies = [
+ "filetime",
+ "libc",
+ "xattr",
 ]
 
 [[package]]
@@ -3004,6 +3185,15 @@ checksum = "ba73ea9cf16a25df0c8caa16c51acb937d5712a8429db78a3ee29d5dcacd3a65"
 
 [[package]]
 name = "vbare"
+version = "0.0.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "51a63d4c173f6a6f7c8f524dcdda615e51f83d12bca9cc129f676229b995ca41"
+dependencies = [
+ "anyhow",
+]
+
+[[package]]
+name = "vbare"
 version = "0.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "87364915bb604e9dab8d05a0b319135f355674a37bc5fd0a54aaffb2d83c093d"
@@ -3341,6 +3531,16 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3ad82d2a33cdc9674dc7465672f271e096168fcdbe0f799d9e6db8c5892679dc"
 
 [[package]]
+name = "xattr"
+version = "1.7.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "963d6fab92d5504b971dc8bd90ca743c2575e590bc8071ea5bc571598667ae08"
+dependencies = [
+ "libc",
+ "rustix 1.1.6",
+]
+
+[[package]]
 name = "yoke"
 version = "0.8.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3442,6 +3642,12 @@ dependencies = [
  "quote",
  "syn 3.0.10",
 ]
+
+[[package]]
+name = "zlib-rs"
+version = "0.6.9"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "aa76918995d776d9dd34d371030be228d021137449771493d56e29f77e4148ac"
 
 [[package]]
 name = "zmij"
