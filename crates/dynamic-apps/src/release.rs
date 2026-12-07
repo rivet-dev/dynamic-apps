@@ -51,8 +51,6 @@ const MANIFEST_PATH: &str = "agentos-package.json";
 const WRITE_BATCH_BYTES: usize = 512 * 1024;
 /// 384 KiB is 512 KiB as base64, which one `v1.process.run` answer holds.
 const EXPORT_PART_BYTES: usize = 384 * 1024;
-const TEMP_ARTIFACT_ACTOR: &str = "tempArtifact";
-const TEMP_ARTIFACT_CHUNK_BYTES: usize = 512 * 1024;
 const OUTPUT_TAIL_BYTES: usize = 2_000;
 const LOG_BATCH_BYTES: usize = 256 * 1024;
 
@@ -373,7 +371,7 @@ fn fail(code: &'static str, message: impl Into<String>) -> anyhow::Error {
 	})
 }
 
-/// Where built packages are stored. The `tempArtifact` actors in the service.
+/// Where built packages are stored. An S3 bucket in the service.
 #[async_trait]
 pub(crate) trait Artifacts: Send + Sync {
 	async fn put(&self, digest: &str, bytes: &[u8]) -> Result<()>;
@@ -764,41 +762,6 @@ fn pack(archive: &[u8]) -> Result<(Vec<u8>, String)> {
 	Ok((package, digest))
 }
 
-struct ClientArtifacts(Client);
-
-#[async_trait]
-impl Artifacts for ClientArtifacts {
-	async fn put(&self, digest: &str, bytes: &[u8]) -> Result<()> {
-		let artifact = self.0.get_or_create(
-			TEMP_ARTIFACT_ACTOR,
-			vec![digest.to_owned()],
-			Default::default(),
-		)?;
-		let begun = artifact
-			.action("begin", vec![json!({ "sizeBytes": bytes.len() })])
-			.await
-			.context("begin the artifact upload")?;
-		// The same source built before: the bytes are already stored.
-		if begun["committed"] == json!(true) {
-			return Ok(());
-		}
-		for (index, chunk) in bytes.chunks(TEMP_ARTIFACT_CHUNK_BYTES).enumerate() {
-			artifact
-				.action(
-					"write",
-					vec![json!({ "index": index, "data": STANDARD.encode(chunk) })],
-				)
-				.await
-				.with_context(|| format!("upload artifact chunk {index}"))?;
-		}
-		artifact
-			.action("commit", Vec::new())
-			.await
-			.context("commit the artifact")?;
-		Ok(())
-	}
-}
-
 /// Sends build output to the app's logs.
 struct AppBuildLog {
 	client: Client,
@@ -1007,12 +970,15 @@ impl Handles<Build> for ReleaseActor {
 			ctx.wait_until(async move {
 				// The actor must not sleep while the build runs in its memory.
 				let _awake = awake;
-				let built = match task_ctx.client() {
-					Ok(client) => {
+				let built = match task_ctx
+					.client()
+					.and_then(|client| Ok((client, crate::shared()?)))
+				{
+					Ok((client, shared)) => {
 						let overrides = npm_overrides_from_env();
 						Builder {
 							vms: &ClientVms(client.clone()),
-							artifacts: &ClientArtifacts(client.clone()),
+							artifacts: shared.store.as_ref(),
 							log: &AppBuildLog {
 								client,
 								app_id: app_id.clone(),

@@ -1,6 +1,7 @@
 // Starts the Engine and Services binaries under test on loopback ports. The
 // binaries are named by DYNAMIC_APPS_E2E_ENGINE_BINARY and
-// DYNAMIC_APPS_E2E_SERVICES_BINARY.
+// DYNAMIC_APPS_E2E_SERVICES_BINARY. Services keeps built releases in the S3
+// bucket the five DYNAMIC_APPS_TEMP_S3_* variables name.
 import { type ChildProcess, spawn } from "node:child_process";
 import {
 	closeSync,
@@ -38,6 +39,28 @@ export function describeStack(dir: string): Stack {
 		port,
 		npmOverrides: {},
 	};
+}
+
+/**
+ * TEMP: Services keeps built releases in an S3 bucket, so a run needs an S3
+ * server, such as a local MinIO, and these five settings. Services reads them
+ * from its environment, which is this process's.
+ */
+function requireReleaseStore(): void {
+	const missing = [
+		"ENDPOINT",
+		"REGION",
+		"BUCKET",
+		"ACCESS_KEY_ID",
+		"SECRET_ACCESS_KEY",
+	]
+		.map((name) => `DYNAMIC_APPS_TEMP_S3_${name}`)
+		.filter((name) => !process.env[name]);
+	if (missing.length > 0) {
+		throw new Error(
+			`set ${missing.join(", ")} to an S3 bucket for built releases to run the end-to-end tests`,
+		);
+	}
 }
 
 function binary(name: string): string {
@@ -153,6 +176,7 @@ export async function startServices(
 	stack: Stack,
 	env: Record<string, string> = {},
 ): Promise<ChildProcess> {
+	requireReleaseStore();
 	const tmp = join(stack.dir, "tmp");
 	mkdirSync(tmp, { recursive: true });
 	const cache =

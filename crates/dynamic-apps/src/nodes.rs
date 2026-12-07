@@ -666,7 +666,7 @@ impl App<'_> {
 			"permissions": { "network": network_permission(state.config.vm.network) },
 			"networkExemptEndpoint": exempt_endpoint(&self.deps.engine_endpoint)?,
 			"software": [{
-				"url": format!("{}/{digest}", self.deps.artifact_url_base.trim_end_matches('/')),
+				"url": (self.deps.release_url)(digest)?,
 				"digest": digest,
 			}],
 			"logSink": {

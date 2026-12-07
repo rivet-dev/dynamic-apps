@@ -34,8 +34,10 @@ only with Nathan's sign-off.
    recommendation (fewest actors first) that Services may ignore.
 8. **Releases are immutable,** built in Services inside an agentOS VM.
    Promotion reuses the built package.
-9. **Artifacts use a temporary SQLite storage actor** until the Files API
-   ships. Name everything about it temp.
+9. **Releases are kept in an S3 bucket, temporarily,** until the Files API
+   ships: one object per built package, named by its digest. Services signs
+   the URL a VM downloads its release from, so the bucket stays private. Name
+   everything about it temp. Development and tests use a local S3 server.
 10. **Services shuts down gracefully,** sending SIGTERM to every VM. It sets
     `RIVET_ENVOY_KEY` to the VM's ID, so the Engine's node list maps to VMs.
     Each node gets one 24 h token and is replaced at 23 h (projected
@@ -63,7 +65,8 @@ Document these for users when the rewrite ships.
    the node through the gateway. Clients that connect to actors directly don't.
 7. **Cold starts.** The first actor call to a cold app waits for a node to
    boot; the first HTTP request to each Services process for a release boots a
-   stateless VM.
+   stateless VM. A machine that has not run a release before downloads its
+   package first.
 8. **Every actor counts the same** toward a node's maximum.
 9. **Nodes that can't start actors aren't detected,** the same as plain
    RivetKit.
@@ -83,3 +86,14 @@ Document these for users when the rewrite ships.
 - **Host functions:** let app code call back into the caller's server, as
   today's Dynamic Apps does through `setDynamicAppsVmOptions({ hostFunctions })`.
   Waits on the agentOS managed VM API serving host functions over a WebSocket.
+
+# Before shipping
+
+- **Move releases to the Files API.** The S3 bucket is temporary: one bucket
+  and one set of credentials for every app, signed download URLs that work for
+  two days, and nothing deletes a package. Don't ship it.
+- **The first package download on a new machine.** With an empty package
+  cache, the first VM downloads the agentOS default packages and then the
+  app's release, which takes seconds. Options: fill the cache when Services
+  starts or when its image is built, and serve the default packages from
+  Services instead of `releases.rivet.dev`.

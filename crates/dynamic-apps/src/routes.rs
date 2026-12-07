@@ -23,6 +23,7 @@ use crate::engine::{Engine, Grant, GrantTarget, TokenRequest};
 use crate::names::{namespace, validate_app_id, APP_ACTOR, LOGS_ACTOR};
 use crate::nodes::{exempt_endpoint, network_permission, SetDesiredNodes, APP_PORT};
 use crate::release::PACKAGE_NAME;
+use crate::temp_store::ReleaseUrl;
 use crate::{StatelessHttp, StatelessRequest};
 
 /// The largest request body `fetch` takes.
@@ -142,7 +143,7 @@ pub(crate) struct Routes {
 	pub(crate) engine: Arc<dyn Engine>,
 	pub(crate) stateless: Arc<dyn StatelessHttp>,
 	pub(crate) engine_endpoint: String,
-	pub(crate) artifact_url_base: String,
+	pub(crate) release_url: ReleaseUrl,
 	pub(crate) now_ms: Arc<dyn Fn() -> i64 + Send + Sync>,
 	/// What each app resolved to for each caller, and when.
 	pub(crate) resolved: Mutex<HashMap<(String, TokenHash), (i64, Resolved)>>,
@@ -229,7 +230,7 @@ impl Routes {
 				"permissions": { "network": network_permission(resolved.vm.network) },
 				"networkExemptEndpoint": exempt_endpoint(&self.engine_endpoint)?,
 				"software": [{
-					"url": format!("{}/{digest}", self.artifact_url_base.trim_end_matches('/')),
+					"url": (self.release_url)(digest)?,
 					"digest": digest,
 				}],
 				"logSink": {

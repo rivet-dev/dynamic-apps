@@ -273,7 +273,7 @@ impl Harness {
 				releases: releases.clone(),
 				services_url: "http://services.test/".to_owned(),
 				engine_endpoint: "http://engine.test:6420".to_owned(),
-				artifact_url_base: "http://services.test/agentos/v1/temp-artifacts".to_owned(),
+				release_url: Arc::new(|digest| Ok(format!("http://store.test/{digest}"))),
 				now_ms: Arc::new(move || now.load(Ordering::SeqCst)),
 			},
 			engine,

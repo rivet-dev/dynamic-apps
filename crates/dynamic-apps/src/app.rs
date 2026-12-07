@@ -24,6 +24,7 @@ use crate::nodes::{vm_key, Asked, Backoff, Node, NodeState, SetDesiredNodes};
 use crate::release::{
 	compute_release_id, source_bytes, validate_source, FileContent, Release, SourceFiles,
 };
+use crate::temp_store::ReleaseUrl;
 use crate::vms::{self, ClientVms, Vms};
 
 /// The releases an app keeps. One more drops the oldest that is not active.
@@ -487,8 +488,8 @@ pub(crate) struct Deps {
 	pub(crate) services_url: String,
 	/// Where a node reaches the Engine.
 	pub(crate) engine_endpoint: String,
-	/// Where a VM downloads a built release: `<artifact_url_base>/<digest>`.
-	pub(crate) artifact_url_base: String,
+	/// Where a VM downloads a built release.
+	pub(crate) release_url: ReleaseUrl,
 	pub(crate) now_ms: Arc<dyn Fn() -> i64 + Send + Sync>,
 }
 
@@ -1041,7 +1042,7 @@ impl Parts {
 				releases: Arc::new(ClientReleases(client)),
 				services_url: shared.config.services_url.clone(),
 				engine_endpoint: shared.config.engine_endpoint.clone(),
-				artifact_url_base: shared.config.artifact_url_base.clone(),
+				release_url: shared.store.url_fn(),
 				now_ms: Arc::new(now_ms),
 			},
 			store: CtxStore(ctx.clone()),

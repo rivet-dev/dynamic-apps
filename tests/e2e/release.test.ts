@@ -5,6 +5,7 @@ import {
 	buildRelease,
 	cleanUp,
 	engine,
+	releaseUrl,
 	services,
 	stack,
 	unique,
@@ -25,10 +26,11 @@ test("a vanilla rivetkit app builds into an aospkg with no .node file and boots"
 	expect(release).toMatchObject({ status: "built", entry: "dist/main.mjs" });
 	expect(release.digest).toMatch(/^sha256:[0-9a-f]{64}$/);
 
-	// The package is what its digest says, and is under the artifact limit.
-	const artifact = await fetch(
-		`${stack.servicesUrl}/agentos/v1/temp-artifacts/${release.digest}`,
-	);
+	// The package is in the release store, which gives it out only for a
+	// signed URL. It is what its digest says, and is under the artifact limit.
+	const signed = releaseUrl(release.digest);
+	expect((await fetch(signed.split("?")[0])).status).toBe(403);
+	const artifact = await fetch(signed);
 	expect(artifact.status).toBe(200);
 	const bytes = Buffer.from(await artifact.arrayBuffer());
 	expect(`sha256:${sha256(bytes)}`).toBe(release.digest);

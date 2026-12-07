@@ -1,4 +1,4 @@
-import { createHash } from "node:crypto";
+import { createHash, createHmac } from "node:crypto";
 import { createClient } from "rivetkit/client";
 import { inject } from "vitest";
 import type { Stack } from "./stack.ts";
@@ -146,9 +146,42 @@ export async function buildRelease(
 	return { id, release };
 }
 
-/** Where a VM downloads a built release from. */
-export function artifactUrl(digest: string): string {
-	return `${stack.servicesUrl}/agentos/v1/temp-artifacts/${digest}`;
+/**
+ * Where a VM downloads a built release from: its object in the release
+ * store's S3 bucket, behind a URL signed the way Services signs one.
+ */
+export function releaseUrl(digest: string, expiresSeconds = 3600): string {
+	const setting = (name: string) =>
+		process.env[`DYNAMIC_APPS_TEMP_S3_${name}`] ?? "";
+	const url = new URL(
+		`${setting("ENDPOINT")}/${setting("BUCKET")}/${digest.replace("sha256:", "")}.aospkg`,
+	);
+	// 20261207T213000Z
+	const time = new Date().toISOString().replace(/[-:]|\.\d{3}/g, "");
+	const scope = `${time.slice(0, 8)}/${setting("REGION")}/s3/aws4_request`;
+	const query = [
+		["X-Amz-Algorithm", "AWS4-HMAC-SHA256"],
+		["X-Amz-Credential", `${setting("ACCESS_KEY_ID")}/${scope}`],
+		["X-Amz-Date", time],
+		["X-Amz-Expires", String(expiresSeconds)],
+		["X-Amz-SignedHeaders", "host"],
+	]
+		.map(([name, value]) => `${name}=${encodeURIComponent(value)}`)
+		.join("&");
+	const request = `GET\n${url.pathname}\n${query}\nhost:${url.host}\n\nhost\nUNSIGNED-PAYLOAD`;
+	const hmac = (key: string | Buffer, data: string) =>
+		createHmac("sha256", key).update(data).digest();
+	const key = scope
+		.split("/")
+		.reduce<string | Buffer>(
+			(key, part) => hmac(key, part),
+			`AWS4${setting("SECRET_ACCESS_KEY")}`,
+		);
+	const signature = hmac(
+		key,
+		`AWS4-HMAC-SHA256\n${time}\n${scope}\n${createHash("sha256").update(request).digest("hex")}`,
+	).toString("hex");
+	return `${url.origin}${url.pathname}?${query}&X-Amz-Signature=${signature}`;
 }
 
 /** A VM with the release mounted. Its files are under the returned `root`. */
@@ -159,7 +192,7 @@ export function vmWithRelease(
 ): { vm: Loose; root: string } {
 	const vm = services.agentOS.getOrCreate([unique("e2e-vm")], {
 		createWithInput: {
-			config: { software: [{ url: artifactUrl(digest), digest }], ...config },
+			config: { software: [{ url: releaseUrl(digest), digest }], ...config },
 		},
 	});
 	return { vm, root: `/opt/agentos/pkgs/dynamic-app/${id}` };

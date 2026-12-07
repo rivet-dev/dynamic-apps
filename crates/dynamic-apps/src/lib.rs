@@ -13,6 +13,7 @@ mod nodes;
 mod release;
 mod routes;
 mod sql;
+mod temp_store;
 mod vms;
 
 use std::sync::{Arc, OnceLock};
@@ -36,6 +37,7 @@ pub use logs::{LogBatch, LogEntry, LogRow, LogsActor};
 pub use names::{namespace, validate_app_id, APP_ACTOR, LOGS_ACTOR, POOL, RELEASE_ACTOR};
 pub use nodes::{Node, NodeState, SetDesiredNodes};
 pub use release::{FileContent, Release, ReleaseActor, SourceFiles};
+pub use temp_store::TempS3Config;
 
 const MESSAGE_BYTES: u32 = 1024 * 1024;
 const SOURCE_MESSAGE_BYTES: u32 = 8 * 1024 * 1024;
@@ -51,8 +53,9 @@ pub struct DynamicAppsConfig {
 	pub engine_token: String,
 	/// Where the Engine reaches Services.
 	pub services_url: String,
-	/// Where a VM downloads a built release: `<artifact_url_base>/<digest>`.
-	pub artifact_url_base: String,
+	/// TEMP: the S3 bucket built releases are kept in until the Files API
+	/// ships. Without one no release can be built.
+	pub temp_release_store: Option<TempS3Config>,
 	/// The namespace and pool the Dynamic Apps actors of Services run in.
 	pub services_namespace: String,
 	pub services_pool: String,
@@ -95,6 +98,7 @@ pub trait StatelessHttp: Send + Sync + 'static {
 pub(crate) struct Shared {
 	pub(crate) config: DynamicAppsConfig,
 	pub(crate) engine: Arc<dyn Engine>,
+	pub(crate) store: Arc<temp_store::TempReleaseStore>,
 }
 
 static SHARED: OnceLock<Arc<Shared>> = OnceLock::new();
@@ -158,6 +162,9 @@ pub fn dynamic_apps_router(client: Client, config: DynamicAppsConfig) -> Router 
 		config.engine_endpoint.clone(),
 		config.engine_token.clone(),
 	));
+	let store = Arc::new(temp_store::TempReleaseStore::new(
+		config.temp_release_store.as_ref(),
+	));
 	let routes = Arc::new(routes::Routes {
 		apps: Arc::new(routes::ClientApps {
 			client,
@@ -168,11 +175,15 @@ pub fn dynamic_apps_router(client: Client, config: DynamicAppsConfig) -> Router 
 		engine: engine.clone(),
 		stateless: config.stateless.clone(),
 		engine_endpoint: config.engine_endpoint.clone(),
-		artifact_url_base: config.artifact_url_base.clone(),
+		release_url: store.url_fn(),
 		now_ms: Arc::new(app::now_ms),
 		resolved: Default::default(),
 		tokens: Default::default(),
 	});
-	let _ = SHARED.set(Arc::new(Shared { config, engine }));
+	let _ = SHARED.set(Arc::new(Shared {
+		config,
+		engine,
+		store,
+	}));
 	routes::router(routes)
 }

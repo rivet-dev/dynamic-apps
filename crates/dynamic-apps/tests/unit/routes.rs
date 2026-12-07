@@ -104,7 +104,7 @@ fn fixture_with(stateless: StubStateless) -> Fixture {
 		engine: engine.clone(),
 		stateless: stateless.clone(),
 		engine_endpoint: "http://engine.test:6420".to_owned(),
-		artifact_url_base: "http://services.test/agentos/v1/temp-artifacts".to_owned(),
+		release_url: Arc::new(|digest| Ok(format!("http://store.test/{digest}"))),
 		now_ms: Arc::new(move || now.load(Ordering::SeqCst)),
 		resolved: Default::default(),
 		tokens: Default::default(),
@@ -268,7 +268,7 @@ async fn the_prefix_is_stripped_and_the_query_kept() {
 				"permissions": { "network": "deny" },
 				"networkExemptEndpoint": { "host": "engine.test", "port": 6420 },
 				"software": [{
-					"url": "http://services.test/agentos/v1/temp-artifacts/sha256:aa",
+					"url": "http://store.test/sha256:aa",
 					"digest": "sha256:aa",
 				}],
 				"logSink": {

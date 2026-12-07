@@ -348,7 +348,7 @@ async fn the_lease_is_taken_before_the_spawn() {
 			"permissions": { "network": "deny" },
 			"networkExemptEndpoint": { "host": "engine.test", "port": 6420 },
 			"software": [{
-				"url": "http://services.test/agentos/v1/temp-artifacts/sha256:a",
+				"url": "http://store.test/sha256:a",
 				"digest": "sha256:a",
 			}],
 			"logSink": {
