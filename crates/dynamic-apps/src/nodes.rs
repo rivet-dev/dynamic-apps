@@ -14,7 +14,7 @@ use serde_json::{json, Value};
 use crate::app::{App, AppState, Network};
 use crate::engine::{Grant, GrantTarget, PoolNode, TokenRequest};
 use crate::error::user_error;
-use crate::names::{LOGS_ACTOR, POOL};
+use crate::names::{APP_ACTOR, LOGS_ACTOR, POOL};
 use crate::release::{Release, PACKAGE_NAME};
 use crate::vms;
 
@@ -31,6 +31,10 @@ const BACKOFF_START_MS: i64 = 5_000;
 const BACKOFF_MAX_MS: i64 = 300_000;
 /// A node that stays ready this long was a good boot.
 const STABLE_MS: i64 = 60_000;
+/// A node whose process crashes again this soon after it was booted again for
+/// a crash is not booted again: it is left to the lease renewal, which drops it
+/// and backs its release off.
+const RESTART_AGAIN_AFTER_MS: i64 = 5_000;
 /// The longest token the Engine mints.
 const NODE_TOKEN_SECONDS: u64 = 86_400;
 /// How long a node's process gets after SIGTERM when its VM is destroyed.
@@ -88,6 +92,9 @@ pub struct Node {
 	/// The node this one was added to replace.
 	#[serde(default)]
 	pub replaces: Option<String>,
+	/// When its process was last booted again after it crashed.
+	#[serde(default)]
+	pub restarted_ms: Option<i64>,
 }
 
 /// How long a release that failed to boot waits before its next boot.
@@ -109,6 +116,19 @@ pub struct ScaleUp {
 	/// pool's actor hint and asks for another node.
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub load: Option<String>,
+}
+
+/// From a node's VM: one of its processes exited. What its exit sink sends.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NodeExited {
+	/// The labels of the exit sink: `node` is the node's ID.
+	#[serde(default)]
+	pub labels: std::collections::BTreeMap<String, String>,
+	/// The process, as `v1.process.spawn` answered.
+	pub process: Value,
+	/// `{ exitCode, signal }`.
+	pub status: Value,
 }
 
 /// The key of the `agentOS` actor that is this node's VM.
@@ -198,15 +218,48 @@ impl AppState {
 			signaled: false,
 			retiring: false,
 			replaces,
+			restarted_ms: None,
 		});
 	}
 
-	/// Doubles the release's boot delay, from 5 s up to 5 min. A failure
-	/// while the delay runs does not raise it again.
-	fn back_off(&mut self, release: &str, now: i64) {
+	/// Marks a node whose process crashed to be booted again under the same
+	/// ID, which is also its key in the Engine. Only a connected node of the
+	/// app whose process is `pid`, and that was not booted again for a crash
+	/// in the last `RESTART_AGAIN_AFTER_MS`. Returns whether it was marked.
+	fn restart(&mut self, id: &str, pid: &Value, now: i64) -> bool {
+		if self.deleting {
+			return false;
+		}
+		let Some(node) = self.nodes.iter_mut().find(|node| node.id == id) else {
+			return false;
+		};
+		let recently = node
+			.restarted_ms
+			.is_some_and(|restarted| now - restarted < RESTART_AGAIN_AFTER_MS);
+		if !node.live()
+			|| node.state != NodeState::Ready
+			|| node.pid.as_ref() != Some(pid)
+			|| recently
+		{
+			return false;
+		}
+		node.state = NodeState::Booting;
+		node.spawned_ms = None;
+		node.ready_ms = None;
+		node.pid = None;
+		node.checks = 0;
+		node.restarted_ms = Some(now);
+		true
+	}
+
+	/// Holds the release's boots off for its delay, 5 s at first. `grow`
+	/// doubles the delay, up to 5 min. A failure while the delay runs
+	/// changes nothing.
+	fn back_off(&mut self, release: &str, now: i64, grow: bool) {
 		let delay_ms = match self.backoff.get(release) {
 			Some(backoff) if backoff.until_ms > now => return,
-			Some(backoff) => (backoff.delay_ms * 2).min(BACKOFF_MAX_MS),
+			Some(backoff) if grow => (backoff.delay_ms * 2).min(BACKOFF_MAX_MS),
+			Some(backoff) => backoff.delay_ms,
 			None => BACKOFF_START_MS,
 		};
 		self.backoff.insert(
@@ -368,18 +421,7 @@ impl AppState {
 			return;
 		};
 		let node = self.nodes.remove(index);
-		let delay_ms = match self.backoff.get(&node.release) {
-			Some(backoff) if backoff.until_ms > now => return,
-			Some(backoff) => backoff.delay_ms,
-			None => BACKOFF_START_MS,
-		};
-		self.backoff.insert(
-			node.release,
-			Backoff {
-				delay_ms,
-				until_ms: now + delay_ms,
-			},
-		);
+		self.back_off(&node.release, now, false);
 	}
 
 	/// The Engine listed the pool's connected nodes. Returns the nodes given
@@ -409,15 +451,21 @@ impl AppState {
 			false
 		});
 		for release in failed {
-			self.back_off(&release, now);
+			self.back_off(&release, now, true);
 		}
 		given_up
 	}
 
-	/// A VM answered its lease renewal with what became of the app's
-	/// process. Returns whether the node was removed.
-	fn renewed(&mut self, id: &str, process: Process, now: i64) -> bool {
-		let Some(index) = self.nodes.iter().position(|node| node.id == id) else {
+	/// A VM answered its lease renewal with what became of `asked`'s
+	/// process. Returns whether the node was removed. An answer about a
+	/// process the node no longer runs, because it was booted again for a
+	/// crash meanwhile, changes nothing.
+	fn renewed(&mut self, asked: &Node, process: Process, now: i64) -> bool {
+		let Some(index) = self
+			.nodes
+			.iter()
+			.position(|node| node.id == asked.id && node.pid == asked.pid)
+		else {
 			return false;
 		};
 		let stable = |node: &Node| node.ready_ms.is_some_and(|ready| now - ready >= STABLE_MS);
@@ -453,7 +501,7 @@ impl AppState {
 			// A draining node's process was told to exit. Any other exit
 			// before the node was stable is a boot that failed.
 			_ if node.state != NodeState::Draining && !stable(&node) => {
-				self.back_off(&node.release, now);
+				self.back_off(&node.release, now, true);
 			}
 			_ => {}
 		}
@@ -710,6 +758,49 @@ impl App<'_> {
 		}
 	}
 
+	/// A node's VM says one of its processes exited. When it is the app's
+	/// process of a connected node, and it crashed or was killed rather than
+	/// leaving on its idle exit, the node is booted again under the same key.
+	/// The Engine then routes the old process's actors to the new one, which
+	/// reports them stopped, so they start again at once instead of after
+	/// the Engine's lost threshold. Returns whether the node is booted again;
+	/// the caller's next step boots it.
+	pub(crate) async fn node_exited(&self, input: NodeExited) -> Result<bool> {
+		let Some(id) = input.labels.get("node") else {
+			return Ok(false);
+		};
+		let clean = input.status["exitCode"] == 0 && input.status["signal"].is_null();
+		let state = self.store.get();
+		let Some(node) = state.nodes.iter().find(|node| &node.id == id).cloned() else {
+			return Ok(false);
+		};
+		// Only a connected node of the app is booted again, so the VM of a
+		// draining node, which was told to stop, is not asked.
+		if clean
+			|| !node.live()
+			|| node.state != NodeState::Ready
+			|| node.pid.as_ref() != Some(&input.process)
+		{
+			return Ok(false);
+		}
+		// The VM is asked, so a report that is late or sent twice never
+		// boots a second process beside a running one.
+		if self.process(&node).await? == Process::Running {
+			return Ok(false);
+		}
+		let now = self.now();
+		let restarted = self.change_state(|state| state.restart(id, &input.process, now));
+		if restarted {
+			tracing::info!(
+				app_id = self.app_id,
+				node_id = id,
+				status = %input.status,
+				"the node's process crashed; booting it again under the same key"
+			);
+		}
+		Ok(restarted)
+	}
+
 	/// The keys of the nodes the Engine lists as connected and not stopping,
 	/// which are the nodes it gives actors to.
 	async fn connected_nodes(&self) -> Result<Vec<String>> {
@@ -821,7 +912,7 @@ impl App<'_> {
 				}
 			};
 			let now = self.now();
-			if self.change_state(|state| state.renewed(&node.id, process, now)) {
+			if self.change_state(|state| state.renewed(node, process, now)) {
 				tracing::info!(
 					app_id = self.app_id,
 					node_id = node.id,
@@ -952,6 +1043,12 @@ impl App<'_> {
 				"actor": { "name": LOGS_ACTOR, "key": [self.app_id] },
 				"action": "append",
 				"labels": { "source": "node", "node": node.id, "release": node.release },
+			},
+			// A crash is seen at once, not at the next lease renewal.
+			"exitSink": {
+				"actor": { "name": APP_ACTOR, "key": [self.app_id] },
+				"action": "nodeExited",
+				"labels": { "node": node.id },
 			},
 			"shutdownGraceMs": SHUTDOWN_GRACE_MS,
 		});

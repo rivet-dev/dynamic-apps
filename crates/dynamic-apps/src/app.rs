@@ -20,7 +20,7 @@ use crate::engine::{
 };
 use crate::error::user_error;
 use crate::names::{namespace, validate_app_id, LOGS_ACTOR, RELEASE_ACTOR};
-use crate::nodes::{vm_key, Backoff, Node, NodeState, ScaleUp, SCALE_UP_TIMEOUT_MS};
+use crate::nodes::{vm_key, Backoff, Node, NodeExited, NodeState, ScaleUp, SCALE_UP_TIMEOUT_MS};
 use crate::release::{
 	compute_release_id, source_bytes, validate_source, FileContent, Release, SourceFiles,
 };
@@ -1134,6 +1134,11 @@ impl Action for ScaleUp {
 	const NAME: &'static str = "scaleUp";
 }
 
+impl Action for NodeExited {
+	type Output = ();
+	const NAME: &'static str = "nodeExited";
+}
+
 /// The scheduled step of node work.
 #[derive(Debug, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -1161,6 +1166,7 @@ impl Actor for AppActor {
 		Resolve,
 		ReleaseBuilt,
 		ScaleUp,
+		NodeExited,
 		Tick,
 	);
 	type Events = ();
@@ -1359,6 +1365,19 @@ impl Handles<ScaleUp> for AppActor {
 			// and a node that a load request added is booted.
 			self.step_soon(&ctx);
 			scaled
+		})
+	}
+}
+
+impl Handles<NodeExited> for AppActor {
+	type Future = BoxFuture<()>;
+
+	fn handle(self: Arc<Self>, ctx: Ctx<Self>, action: NodeExited) -> Self::Future {
+		Box::pin(async move {
+			if Parts::new(&ctx)?.app(&self).node_exited(action).await? {
+				self.step_soon(&ctx);
+			}
+			Ok(())
 		})
 	}
 }

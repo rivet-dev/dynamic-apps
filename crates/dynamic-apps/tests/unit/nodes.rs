@@ -255,6 +255,19 @@ impl Fixture {
 		self.world.lock().unwrap().destroyed.push(id.to_owned());
 	}
 
+	/// The node's VM reports that a process exited, as its exit sink does.
+	async fn report_exit(&self, id: &str, pid: u32, status: Value) -> bool {
+		self.harness
+			.app()
+			.node_exited(NodeExited {
+				labels: [("node".to_owned(), id.to_owned())].into(),
+				process: json!({ "generation": 1, "pid": pid }),
+				status,
+			})
+			.await
+			.unwrap()
+	}
+
 	fn destroyed(&self) -> Vec<String> {
 		self.world.lock().unwrap().destroyed.clone()
 	}
@@ -664,6 +677,12 @@ async fn the_lease_is_taken_before_the_spawn() {
 				"action": "append",
 				"labels": { "source": "node", "node": node.id, "release": release },
 			},
+			// The app's actor hears of a crash at once.
+			"exitSink": {
+				"actor": { "name": "dynamicApps.app", "key": ["acme"] },
+				"action": "nodeExited",
+				"labels": { "node": node.id },
+			},
 			"shutdownGraceMs": 15_000,
 		})
 	);
@@ -809,6 +828,112 @@ async fn a_node_that_crashes_right_after_ready_backs_its_release_off() {
 	fixture.step().await;
 	assert!(fixture.nodes().is_empty());
 	assert!(fixture.harness.state().backoff.is_empty());
+}
+
+#[tokio::test]
+async fn a_node_whose_process_crashes_is_booted_again_at_once_under_the_same_key() {
+	let fixture = Fixture::new().await;
+	let id = fixture.ready().await;
+
+	// The app is killed; its VM says so at once.
+	fixture.advance(10_000);
+	fixture.exit(&id, 137);
+	assert!(
+		fixture
+			.report_exit(&id, 7, json!({ "exitCode": 137, "signal": "SIGKILL" }))
+			.await
+	);
+	assert_eq!(fixture.ids(NodeState::Booting), std::slice::from_ref(&id));
+
+	// The next step spawns the app again in the same VM, so its envoy
+	// connects with the same key, and no boot delay is taken.
+	fixture.step().await;
+	assert_eq!(fixture.spawned(), [id.clone(), id.clone()]);
+	fixture.connect_all();
+	fixture.advance(2_000);
+	fixture.step().await;
+	assert_eq!(fixture.ids(NodeState::Ready), std::slice::from_ref(&id));
+	assert!(fixture.destroyed().is_empty());
+	assert!(fixture.harness.state().backoff.is_empty());
+}
+
+#[tokio::test]
+async fn a_renewal_that_answers_for_the_crashed_process_leaves_the_node_booted_again() {
+	let fixture = Fixture::new().await;
+	let id = fixture.ready().await;
+	let asked = fixture.nodes()[0].clone();
+
+	// A renewal asks the VM, the process crashes and is reported, and the
+	// renewal's answer about the crashed process arrives after the report.
+	fixture.exit(&id, 1);
+	assert!(fixture.report_exit(&id, 7, json!({ "exitCode": 1 })).await);
+	let now = fixture.now();
+	let mut removed = true;
+	fixture
+		.harness
+		.store
+		.change(&mut |state| removed = state.renewed(&asked, Process::Gone, now));
+	assert!(!removed);
+	assert_eq!(fixture.ids(NodeState::Booting), std::slice::from_ref(&id));
+	assert!(fixture.harness.state().backoff.is_empty());
+	assert!(fixture.destroyed().is_empty());
+}
+
+#[tokio::test]
+async fn a_node_that_crashes_again_right_after_it_was_booted_again_is_left_to_the_lease_renewal() {
+	let fixture = Fixture::new().await;
+	let release = fixture.harness.state().active_release.unwrap();
+	let id = fixture.ready().await;
+	fixture.exit(&id, 1);
+	assert!(fixture.report_exit(&id, 7, json!({ "exitCode": 1 })).await);
+	fixture.step().await;
+	fixture.connect_all();
+	fixture.advance(2_000);
+	fixture.step().await;
+	assert_eq!(fixture.ids(NodeState::Ready), std::slice::from_ref(&id));
+
+	// A crash 20 s later boots it again too.
+	fixture.advance(18_000);
+	fixture.exit(&id, 1);
+	assert!(fixture.report_exit(&id, 7, json!({ "exitCode": 1 })).await);
+	fixture.step().await;
+	fixture.connect_all();
+	fixture.advance(2_000);
+	fixture.step().await;
+	assert_eq!(fixture.ids(NodeState::Ready), std::slice::from_ref(&id));
+
+	// The next crash, 3 s after that boot, boots nothing: the renewal drops
+	// the node and backs the release off, as for any crash.
+	fixture.advance(1_000);
+	fixture.exit(&id, 1);
+	assert!(!fixture.report_exit(&id, 7, json!({ "exitCode": 1 })).await);
+	fixture.advance(27_000);
+	fixture.step().await;
+	assert!(fixture.nodes().is_empty());
+	assert_eq!(fixture.destroyed(), [id]);
+	assert_eq!(fixture.harness.state().backoff[&release].delay_ms, 5_000);
+	assert_eq!(fixture.spawned().len(), 3);
+}
+
+#[tokio::test]
+async fn an_idle_exit_or_a_report_that_does_not_match_boots_nothing() {
+	let fixture = Fixture::new().await;
+	let id = fixture.ready().await;
+
+	// Another process of the VM, and a crash the VM does not confirm.
+	assert!(!fixture.report_exit(&id, 8, json!({ "exitCode": 1 })).await);
+	assert!(!fixture.report_exit(&id, 7, json!({ "exitCode": 1 })).await);
+	// An unknown node.
+	assert!(
+		!fixture
+			.report_exit("other", 7, json!({ "exitCode": 1 }))
+			.await
+	);
+	// The idle exit leaves the node to the renewal and the next request.
+	fixture.exit(&id, 0);
+	assert!(!fixture.report_exit(&id, 7, json!({ "exitCode": 0 })).await);
+	assert_eq!(fixture.ids(NodeState::Ready), [id]);
+	assert_eq!(fixture.spawned().len(), 1);
 }
 
 #[tokio::test]

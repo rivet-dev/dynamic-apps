@@ -164,7 +164,7 @@ test("the next call boots a node again", async () => {
 	expect(await nodeVms(fixture.id)).toHaveLength(1);
 });
 
-test("killing the node's process gets it replaced on the next call", async () => {
+test("a killed node's process is booted again under the same key within seconds", async () => {
 	const before = (await appStatus(fixture.app)).nodes[0];
 	expect(before.state).toBe("ready");
 	const vm = services.agentOS.get(["dynamic-apps", fixture.id, before.id]);
@@ -172,27 +172,39 @@ test("killing the node's process gets it replaced on the next call", async () =>
 		(process: any) => process.running,
 	);
 	await vm.v1.process.signal({ process: running.process, signal: "SIGKILL" });
+	const killed = Date.now();
 
-	// The actor's state is in the Engine, so the call only needs a node. A
-	// killed process loses what its actors had not saved yet, which here is
-	// at most the last call. The Engine may take a moment to see that the
-	// node is gone, and until then a call fails.
+	// The VM tells the app's actor at once, which spawns the app again in
+	// the same VM. Its envoy connects with the node's key, and the Engine
+	// moves the dead process's actors to it instead of waiting out its lost
+	// threshold. A killed process loses what its actors had not saved yet,
+	// which here is at most the last call.
 	const count = await waitFor(
-		"a call to succeed on a new node",
-		120_000,
+		"a call to succeed on the node booted again",
+		60_000,
 		() => client.counter.getOrCreate(["k1"]).increment(),
-		2000,
+		250,
 	);
+	const recoveredMs = Date.now() - killed;
 	expect(count).toBeGreaterThanOrEqual(2);
-	const after = await waitFor("the new node to be ready", 60_000, async () => {
-		const status = await appStatus(fixture.app);
-		return ready(status).length === 1 && ready(status)[0];
-	});
-	expect(after.id).not.toBe(before.id);
-	expect((await client.counter.get(["k1"]).info()).node).toBe(after.id);
-	// The dead node's VM is gone, and the app has one VM again.
-	await expect(vm.v1.vm.lease({})).rejects.toThrow();
+	expect(recoveredMs).toBeLessThan(15_000);
+	const after = await waitFor(
+		"the node to be ready again",
+		30_000,
+		async () => {
+			const status = await appStatus(fixture.app);
+			return ready(status).length === 1 && ready(status)[0];
+		},
+	);
+	expect(after.id).toBe(before.id);
+	expect((await client.counter.get(["k1"]).info()).node).toBe(before.id);
+	// The same VM runs the app again, and it is the app's only VM.
+	expect(
+		plain(await vm.v1.process.list({})).filter(
+			(process: any) => process.running,
+		),
+	).toHaveLength(1);
 	expect(await nodeVms(fixture.id)).toEqual([
-		`dynamic-apps/${fixture.id}/${after.id}`,
+		`dynamic-apps/${fixture.id}/${before.id}`,
 	]);
 });
