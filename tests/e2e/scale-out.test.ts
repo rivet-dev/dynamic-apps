@@ -323,16 +323,17 @@ test("sigterm reaches every node of an app before services exits", async () => {
 	expect(await restartServices()).toBeLessThan(BUDGET_MS);
 
 	// Both nodes were told to stop: the sleep hook of an actor on each ran,
-	// and the actor wakes on a new node with what it counted.
+	// and the actor wakes with what it counted. The app's nodes are booted
+	// again under their keys, so it may wake on a node with the same key, in
+	// a new process.
 	for (const actor of watched.values()) {
 		const info = await waitFor(
-			"the actor to wake on a new node",
+			"the actor to wake again",
 			180_000,
 			() => client.counter.get([actor]).info(),
 			2000,
 		);
 		expect(info.slept).toBe((before.get(actor) ?? 0) + 1);
-		expect([...nodeOf.values()]).not.toContain(info.node);
 	}
 });
 

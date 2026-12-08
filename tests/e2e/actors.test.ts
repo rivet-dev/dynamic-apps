@@ -130,7 +130,7 @@ test("an actor call succeeds after Services restarts", async () => {
 		await startServices(stack);
 
 		// The Engine finds the node gone and asks for one. The app's actor,
-		// awake again in the new process, boots it.
+		// awake again in the new process, boots it again under its key.
 		const count = await waitFor(
 			"a call to succeed after the restart",
 			180_000,
@@ -139,7 +139,7 @@ test("an actor call succeeds after Services restarts", async () => {
 		);
 		expect(count).toBe(2);
 		const after = await readyNode(app);
-		expect(after.id).not.toBe(before.id);
+		expect(after.id).toBe(before.id);
 		expect((await counter.info()).node).toBe(after.id);
 	} finally {
 		await cleanUp(() => app.delete());

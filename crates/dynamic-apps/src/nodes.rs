@@ -92,7 +92,8 @@ pub struct Node {
 	/// The node this one was added to replace.
 	#[serde(default)]
 	pub replaces: Option<String>,
-	/// When its process was last booted again after it crashed.
+	/// When it was last booted again under its key: after its process
+	/// crashed, or after its VM started again or was gone.
 	#[serde(default)]
 	pub restarted_ms: Option<i64>,
 }
@@ -243,12 +244,7 @@ impl AppState {
 		{
 			return false;
 		}
-		node.state = NodeState::Booting;
-		node.spawned_ms = None;
-		node.ready_ms = None;
-		node.pid = None;
-		node.checks = 0;
-		node.restarted_ms = Some(now);
+		node.boot_again(now);
 		true
 	}
 
@@ -460,6 +456,12 @@ impl AppState {
 	/// process. Returns whether the node was removed. An answer about a
 	/// process the node no longer runs, because it was booted again for a
 	/// crash meanwhile, changes nothing.
+	///
+	/// A connected node whose VM started again or is gone, as after a
+	/// killed Services process, is booted again under the same key instead.
+	/// Its envoy then tells the Engine that the actors of the node are
+	/// stopped, so they start again at once and not after the Engine's lost
+	/// threshold. It is not removed, and its VM is not destroyed.
 	fn renewed(&mut self, asked: &Node, process: Process, now: i64) -> bool {
 		let Some(index) = self
 			.nodes
@@ -468,6 +470,16 @@ impl AppState {
 		else {
 			return false;
 		};
+		if process == Process::Lost {
+			let node = &mut self.nodes[index];
+			let recently = node
+				.restarted_ms
+				.is_some_and(|restarted| now - restarted < RESTART_AGAIN_AFTER_MS);
+			if !self.deleting && node.live() && node.state == NodeState::Ready && !recently {
+				node.boot_again(now);
+				return false;
+			}
+		}
 		let stable = |node: &Node| node.ready_ms.is_some_and(|ready| now - ready >= STABLE_MS);
 		if process == Process::Running {
 			// A node that connected after its release last failed to boot,
@@ -553,6 +565,17 @@ impl Node {
 		self.state != NodeState::Draining && !self.retiring
 	}
 
+	/// Marks the node to be booted again under the same ID, which is also
+	/// its key in the Engine. The next step boots it.
+	fn boot_again(&mut self, now: i64) {
+		self.state = NodeState::Booting;
+		self.spawned_ms = None;
+		self.ready_ms = None;
+		self.pid = None;
+		self.checks = 0;
+		self.restarted_ms = Some(now);
+	}
+
 	fn drain(&mut self, now: i64) {
 		self.state = NodeState::Draining;
 		self.draining_ms = Some(now);
@@ -628,7 +651,8 @@ impl App<'_> {
 	/// Boots a node when the app has none and waits, until `deadline`, for the
 	/// Engine to list a node of the app. Every node that was connected and
 	/// whose process has exited is dropped, and one is booted when none is
-	/// left. A node whose process exits before it connects is a boot that
+	/// left. One whose VM started again or is gone is booted again under its
+	/// key. A node whose process exits before it connects is a boot that
 	/// failed, and ends the wait when no other node is on its way.
 	async fn ensure_node(&self, deadline: i64) -> Result<()> {
 		let unavailable = |reason: String| user_error("node_unavailable", reason);
@@ -691,7 +715,8 @@ impl App<'_> {
 			// that was connected has exited, on its idle exit or a crash, or
 			// is about to. One that is booting is looked at as each of
 			// `CHECKS_MS` passes. A node whose process is gone is dropped
-			// here, and the next round boots another or tells why not.
+			// here, or marked to boot again when its VM is, and the next
+			// round boots it or another, or tells why not.
 			let looked: Vec<Node> = live
 				.iter()
 				.filter(|node| {
@@ -705,8 +730,20 @@ impl App<'_> {
 			let state = self.store.get();
 			let mut changed = false;
 			for node in &looked {
-				if !state.nodes.iter().any(|other| other.id == node.id) {
+				// Dropped, or marked to be booted again under its key.
+				let Some(now_node) = state.nodes.iter().find(|other| other.id == node.id) else {
 					changed = true;
+					continue;
+				};
+				if now_node.pid != node.pid {
+					changed = true;
+					continue;
+				}
+				// Its VM did not answer, as while the VMs' actors move to a
+				// Services process that started again. Whether its process
+				// runs is not known, so it is asked again in the next round
+				// instead of being drained.
+				if unasked.contains(&node.id) {
 					continue;
 				}
 				// Its process still runs. A node that was connected and that
@@ -912,7 +949,15 @@ impl App<'_> {
 				}
 			};
 			let now = self.now();
-			if self.change_state(|state| state.renewed(node, process, now)) {
+			let (removed, again) = self.change_state(|state| {
+				let removed = state.renewed(node, process, now);
+				let again = state
+					.nodes
+					.iter()
+					.any(|other| other.id == node.id && other.restarted_ms == Some(now));
+				(removed, again)
+			});
+			if removed {
 				tracing::info!(
 					app_id = self.app_id,
 					node_id = node.id,
@@ -920,6 +965,12 @@ impl App<'_> {
 					"the node's process is gone; dropping its VM"
 				);
 				self.destroy_vm(&node.id).await;
+			} else if again {
+				tracing::info!(
+					app_id = self.app_id,
+					node_id = node.id,
+					"the node's VM started again or is gone; booting it again under the same key"
+				);
 			}
 			None
 		}))
