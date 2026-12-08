@@ -61,9 +61,13 @@ const FIND_NATIVE_ADDONS: &str =
 	&& find . -name '*.node' -type f | head -n 5";
 /// Packs the app the same way every time and cuts the archive into parts.
 /// `node_modules/.bin` holds links that point up a folder, which a VM refuses.
+/// Source maps and type declarations in `node_modules` are never loaded when
+/// the app runs and are almost half of a RivetKit app's bytes, so they are
+/// left out: every VM that does not have the release cached downloads it.
 fn pack_script() -> String {
 	format!(
-		"if [ -d node_modules ]; then find node_modules -name .bin -type d -prune -exec rm -rf {{}} +; fi \
+		"if [ -d node_modules ]; then find node_modules -name .bin -type d -prune -exec rm -rf {{}} + \
+		&& find node_modules -type f \\( -name '*.map' -o -name '*.d.ts' -o -name '*.d.mts' -o -name '*.d.cts' \\) -delete; fi \
 		&& rm -rf {OUT_DIR} && mkdir -p {OUT_DIR} \
 		&& tar --sort=name --mtime=@0 --owner=0 --group=0 -czf - . | split -b {EXPORT_PART_BYTES} - {OUT_DIR}/part. \
 		&& ls {OUT_DIR}"
