@@ -327,13 +327,24 @@ function childrenOf(pid: number): number[] {
 	return children;
 }
 
+/** What `/proc` says about a process, or nothing when it has just exited. */
+function procFile(pid: number, name: string): string {
+	try {
+		return readFileSync(`/proc/${pid}/${name}`, "utf8");
+	} catch {
+		// The sidecar ends with its last VM, between the scan and this read.
+		return "";
+	}
+}
+
 function residentMb(pid: number): number {
-	const status = readFileSync(`/proc/${pid}/status`, "utf8");
+	const status = procFile(pid, "status");
 	return Number(/VmRSS:\s+(\d+) kB/.exec(status)?.[1] ?? 0) / 1024;
 }
 
 function cpuSeconds(pid: number): number {
-	const stat = readFileSync(`/proc/${pid}/stat`, "utf8");
+	const stat = procFile(pid, "stat");
+	if (!stat) return 0;
 	const fields = stat.slice(stat.lastIndexOf(")") + 2).split(" ");
 	// utime and stime, in ticks of 10 ms.
 	return (Number(fields[11]) + Number(fields[12])) / 100;

@@ -442,6 +442,8 @@ pub(crate) struct Deps {
 	pub(crate) release_url: ReleaseUrl,
 	/// How long a node runs no actor before its process exits.
 	pub(crate) node_idle_exit_ms: u64,
+	/// How old a node gets before another node replaces it.
+	pub(crate) node_replace_age_ms: i64,
 	/// Experimental. The actors at which a node asks for another, or 0.
 	pub(crate) node_actor_hint: u32,
 	/// Experimental. The most nodes an app gets under load.
@@ -993,6 +995,7 @@ impl Parts {
 				engine_endpoint: shared.config.engine_endpoint.clone(),
 				release_url: shared.store.url_fn(),
 				node_idle_exit_ms: shared.config.node_idle_exit_ms,
+				node_replace_age_ms: shared.config.node_replace_age_ms as i64,
 				node_actor_hint: shared.config.experimental_node_actor_hint,
 				max_nodes: shared.config.experimental_max_nodes,
 				now_ms: Arc::new(now_ms),
@@ -1252,7 +1255,8 @@ impl Handles<Delete> for AppActor {
 		Box::pin(async move {
 			let parts = Parts::new(&ctx)?;
 			parts.app(&self).delete().await?;
-			// The app's logs go with it.
+			// The app's logs go with it: their rows now, and their actor
+			// once the app's VMs have printed their last lines.
 			let logs = ctx.client().and_then(|client| {
 				client.get(
 					LOGS_ACTOR,

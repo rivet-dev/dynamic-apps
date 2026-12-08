@@ -72,9 +72,10 @@ fn apps_error(error: anyhow::Error) -> AppsError {
 	let text = format!("{error:#}");
 	match remote_code(&error) {
 		Some((group, code, message)) => match (group.as_str(), code.as_str()) {
-			// An app that is being deleted is gone for a request to it.
+			// An app that is being deleted is gone for a request to it, and
+			// so is one whose actor `delete` is destroying.
 			("user", "app_not_found" | "app_deleting" | "no_active_release")
-			| ("actor", "not_found") => AppsError::NotFound,
+			| ("actor", "not_found" | "destroying") => AppsError::NotFound,
 			("user", "forbidden") | ("auth", _) => AppsError::Refused,
 			("user", "node_unavailable") => AppsError::NoNode(message),
 			(_, "forbidden" | "unauthorized") => AppsError::Refused,

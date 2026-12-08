@@ -30,6 +30,11 @@ const MAX_READ_BYTES: usize = 512 * 1024;
 const MAX_WAIT_MS: u64 = 25_000;
 /// Old rows are deleted this many at a time.
 const TRIM_STEP: u32 = 256;
+/// How long the actor stays after `destroy`. A VM of a deleted app prints on
+/// its way out, and a line that found no logs actor would make a new one,
+/// which nothing would remove. A node gets about twenty seconds to stop, and
+/// a VM that serves HTTP stays five minutes after its last request.
+const DESTROY_AFTER_MS: i64 = 6 * 60 * 1000;
 
 const CREATE_TABLE: &str = "CREATE TABLE IF NOT EXISTS dynamic_apps_logs (
 	seq INTEGER PRIMARY KEY,
@@ -253,6 +258,15 @@ impl Logs {
 		Ok(())
 	}
 
+	/// Removes every row and every line still being received.
+	pub(crate) async fn clear(&self, sql: &impl Sql) -> Result<()> {
+		let mut window = self.window.lock().await;
+		window.partials.clear();
+		window.size = None;
+		sql.run("DELETE FROM dynamic_apps_logs", Vec::new()).await?;
+		Ok(())
+	}
+
 	/// Returns the rows after `after_seq`, oldest first. With `wait_ms` and no
 	/// rows, waits for the next append.
 	pub(crate) async fn read(&self, sql: &impl Sql, request: Read) -> Result<ReadResult> {
@@ -376,7 +390,8 @@ impl Action for Read {
 	const NAME: &'static str = "read";
 }
 
-/// Removes the actor and its rows. Called when the app is deleted.
+/// Removes the rows now and the actor `DESTROY_AFTER_MS` later. Called when
+/// the app is deleted.
 #[derive(Debug, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Destroy {}
@@ -386,11 +401,21 @@ impl Action for Destroy {
 	const NAME: &'static str = "destroy";
 }
 
+/// The scheduled end of an actor that `destroy` was called on.
+#[derive(Debug, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Expire {}
+
+impl Action for Expire {
+	type Output = ();
+	const NAME: &'static str = "expire";
+}
+
 #[async_trait]
 impl Actor for LogsActor {
 	type State = ();
 	type Input = ();
-	type Actions = (Append, Read, Destroy);
+	type Actions = (Append, Read, Destroy, Expire);
 	type Events = ();
 	type Queue = ();
 	type ConnParams = ();
@@ -433,6 +458,20 @@ impl Handles<Destroy> for LogsActor {
 	type Future = BoxFuture<()>;
 
 	fn handle(self: Arc<Self>, ctx: Ctx<Self>, _action: Destroy) -> Self::Future {
+		Box::pin(async move {
+			self.logs.clear(ctx.sql()).await?;
+			// The few lines that still arrive go with the actor.
+			let at = crate::app::now_ms() + DESTROY_AFTER_MS;
+			ctx.schedule().at(at, Expire::NAME, &[]).await?;
+			Ok(())
+		})
+	}
+}
+
+impl Handles<Expire> for LogsActor {
+	type Future = BoxFuture<()>;
+
+	fn handle(self: Arc<Self>, ctx: Ctx<Self>, _action: Expire) -> Self::Future {
 		Box::pin(async move { ctx.destroy() })
 	}
 }

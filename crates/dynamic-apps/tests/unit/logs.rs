@@ -322,3 +322,23 @@ fn actions_decode_from_the_arguments_clients_send() {
 	assert_eq!(read.after_seq, None);
 	rivetkit::action::decode_positional::<Destroy>(&args(serde_json::json!([]))).unwrap();
 }
+
+#[tokio::test]
+async fn clear_removes_every_row_and_what_follows_is_stored_again() {
+	let (sql, logs) = store().await;
+	let node = [("source", "node"), ("node", "n1"), ("release", "r1")];
+	logs.append(&sql, batch(&node, &[("stdout", 1, "one\ntwo\nhalf a li")]))
+		.await
+		.unwrap();
+	assert_eq!(messages(&read_all(&sql, &logs, 0).await), ["one", "two"]);
+
+	logs.clear(&sql).await.unwrap();
+	assert!(read_all(&sql, &logs, 0).await.is_empty());
+
+	// The line that was half received went too, and the window counts
+	// from nothing.
+	logs.append(&sql, batch(&node, &[("stdout", 2, "ne\nlater\n")]))
+		.await
+		.unwrap();
+	assert_eq!(messages(&read_all(&sql, &logs, 0).await), ["ne", "later"]);
+}

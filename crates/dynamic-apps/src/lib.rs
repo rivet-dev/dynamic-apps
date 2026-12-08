@@ -46,6 +46,10 @@ pub use temp_store::TempS3Config;
 /// the cost of one idle VM per app for that minute.
 pub const DEFAULT_NODE_IDLE_EXIT_MS: u64 = 60_000;
 
+/// The default of `DynamicAppsConfig::node_replace_age_ms`: early enough that
+/// a node is gone before it is 23 hours old, an hour before its token ends.
+pub const DEFAULT_NODE_REPLACE_AGE_MS: u64 = 23 * 3_600_000 - 2 * 60_000;
+
 /// Experimental. The default of
 /// `DynamicAppsConfig::experimental_node_actor_hint`: half the awake actors
 /// one node ran on the default heap, because a node keeps filling after it
@@ -78,6 +82,9 @@ pub struct DynamicAppsConfig {
 	/// How long an app's node runs no actor before its process exits and its
 	/// VM goes. The app's next actor call boots it again.
 	pub node_idle_exit_ms: u64,
+	/// How old a node gets before another node replaces it. A node's token
+	/// lasts 24 hours. Tests shorten it.
+	pub node_replace_age_ms: u64,
 	/// Experimental. The number of actors at which a node asks for another
 	/// node of its app. It is a hint: nothing stops a node from taking more.
 	/// 0 sets no hint, and every app stays on one node.

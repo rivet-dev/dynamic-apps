@@ -13,6 +13,8 @@ import {
 	type Loose,
 	nodeVms,
 	poolNodes,
+	SEED_APP,
+	seed,
 	stack,
 	type TestApp,
 	waitFor,
@@ -190,6 +192,82 @@ test("an app at its most nodes gets no more", async () => {
 	expect(await nodeVms(fixture.id)).toHaveLength(MAX_NODES);
 });
 
+test("a new release replaces all three nodes while the actors are called", async () => {
+	const next = await seed("v2");
+	const keys = Array.from({ length: 40 }, (_, index) => key(index));
+	await touch(40);
+
+	// Every actor is called again and again while the release changes.
+	const calls: Array<{ key: string; version: string; failed: boolean }> = [];
+	let calling = true;
+	const caller = (async () => {
+		for (let turn = 0; calling; turn++) {
+			const actor = keys[turn % keys.length];
+			const call = client.counter
+				.get([actor])
+				.info()
+				.then(
+					(info: any) =>
+						calls.push({ key: actor, version: info.version, failed: false }),
+					() => calls.push({ key: actor, version: "", failed: true }),
+				);
+			if (turn % 8 === 7) await call;
+		}
+	})();
+	try {
+		const deployed = await fixture.app.deploy({
+			from: { app: SEED_APP, release: next },
+		});
+		expect(deployed.status).toBe("active");
+
+		// Each node is replaced by one new node, and the old ones go.
+		const replaced = await waitFor(
+			"three new ready nodes and no old one",
+			120_000,
+			async () => {
+				const status = await appStatus(fixture.app);
+				return (
+					status.nodes.length === MAX_NODES &&
+					ready(status).length === MAX_NODES &&
+					status.nodes.every((node: any) => !seen.includes(node.id)) &&
+					ready(status)
+				);
+			},
+			500,
+		);
+		// Every actor answers from the new release.
+		await waitFor("every actor on the new release", 60_000, () => {
+			const last = new Map<string, string>();
+			for (const call of calls) {
+				if (!call.failed) last.set(call.key, call.version);
+			}
+			return keys.every((actor) => last.get(actor) === "v2");
+		});
+		const listed = await poolNodes(fixture.namespace);
+		expect(listed.map((node) => node.key).sort()).toEqual([...replaced].sort());
+		await waitFor(
+			"the old nodes' VMs to be gone",
+			60_000,
+			async () => (await nodeVms(fixture.id)).length === MAX_NODES,
+		);
+		seen = replaced;
+	} finally {
+		calling = false;
+		await caller;
+	}
+	// A call that is in an old node when its actor is moved off it can fail:
+	// the Engine does not send such a call again. Almost none is.
+	expect(calls.length).toBeGreaterThan(100);
+	const failed = calls.filter((call) => call.failed).length;
+	console.log(
+		`${failed} of ${calls.length} calls failed during the replacement`,
+	);
+	expect(
+		failed,
+		`${failed} of ${calls.length} calls failed`,
+	).toBeLessThanOrEqual(Math.ceil(calls.length / 50));
+});
+
 test("every actor sleeps, every node exits by itself and the app is at zero VMs", async () => {
 	// The actors sleep after ten idle seconds, each node leaves ten seconds
 	// after its last actor slept, and the app finds that at its next
@@ -274,6 +352,40 @@ test("services exits within the budget when an app on two nodes ignores sigterm"
 		expect(took).toBeLessThan(BUDGET_MS);
 	} finally {
 		await cleanUp(() => stubborn.app.delete());
+	}
+});
+
+test("delete removes an app while the node a load request asked for is booting", async () => {
+	const booting = await createApp();
+	let deleted = false;
+	try {
+		const on = appClient(booting.namespace);
+		// One short of the hint on the first node. The next actor makes the
+		// node ask for another, which Services boots after its answer.
+		await wake(0, HINT - 1, on);
+		await on.counter.getOrCreate([key(HINT - 1)]).increment();
+		await waitFor(
+			"a second node to be booting",
+			30_000,
+			async () => (await appStatus(booting.app)).nodes.length === 2,
+			20,
+		);
+		await booting.app.delete();
+		deleted = true;
+
+		// Both VMs go, the one that was booting too, and none comes back.
+		await waitFor(
+			"the app's VMs to go",
+			60_000,
+			async () => (await nodeVms(booting.id)).length === 0,
+			1000,
+		);
+		await new Promise((resolve) => setTimeout(resolve, 3000));
+		expect(await nodeVms(booting.id)).toEqual([]);
+		const pool = await engine(`/pools/default?namespace=${booting.namespace}`);
+		expect(pool.status).not.toBe(200);
+	} finally {
+		if (!deleted) await cleanUp(() => booting.app.delete());
 	}
 });
 

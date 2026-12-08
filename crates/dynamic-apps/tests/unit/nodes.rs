@@ -9,6 +9,8 @@ use super::*;
 use crate::app::tests::{error_code, Harness, StubEngine, StubVms, VmCall};
 use crate::app::{ConfigInput, Store};
 
+const REPLACE_AGE_MS: i64 = crate::DEFAULT_NODE_REPLACE_AGE_MS as i64;
+
 /// The VMs of the stub: which run a process, and which were destroyed.
 #[derive(Default)]
 struct World {
@@ -244,6 +246,13 @@ impl Fixture {
 			.lock()
 			.unwrap()
 			.retain(|key| key != id);
+	}
+
+	/// The node's VM is gone: its lease ran out, and its actor destroyed
+	/// itself.
+	fn lose_vm(&self, id: &str) {
+		self.restart_vm(id);
+		self.world.lock().unwrap().destroyed.push(id.to_owned());
 	}
 
 	fn destroyed(&self) -> Vec<String> {
@@ -529,6 +538,77 @@ async fn a_node_whose_vm_started_again_is_dropped_and_booted_again_with_no_delay
 }
 
 #[tokio::test]
+async fn a_node_that_was_booting_when_its_vm_started_again_is_given_up_with_no_delay() {
+	let fixture = Fixture::new().await;
+	let first = fixture.ready().await;
+	// A load request adds a second node. Its app is spawned, and nothing
+	// has seen it connected yet.
+	fixture.load(&first).await.unwrap();
+	fixture.step().await;
+	let booting = fixture.ids(NodeState::Booting);
+	assert_eq!(booting.len(), 1);
+
+	// Services is away for longer than a node gets to connect, and both
+	// VMs start again with it.
+	fixture.advance(47_000);
+	fixture.restart_vm(&first);
+	fixture.restart_vm(&booting[0]);
+
+	// The step that finds them asks each VM before it gives a node up. No
+	// VM says that the release failed to boot.
+	fixture.step().await;
+	assert!(fixture.nodes().is_empty());
+	assert!(fixture.harness.state().backoff.is_empty());
+	assert_eq!(fixture.destroyed().len(), 2);
+
+	// So the next request boots a node at once.
+	fixture.connect_after(1);
+	fixture.scale_up().await.unwrap();
+	assert_eq!(fixture.ids(NodeState::Ready).len(), 1);
+	assert_eq!(fixture.spawned().len(), 3);
+}
+
+#[tokio::test]
+async fn a_booting_node_whose_vm_does_not_answer_is_given_up_with_no_delay() {
+	let fixture = Fixture::new().await;
+	let first = fixture.ready().await;
+	fixture.load(&first).await.unwrap();
+	fixture.step().await;
+	assert_eq!(fixture.ids(NodeState::Booting).len(), 1);
+
+	// No VM answers when the node's time to connect is over, as while the
+	// VMs' actors move to a Services process that started again.
+	fixture.advance(47_000);
+	fixture.world.lock().unwrap().unreachable = true;
+	fixture.step().await;
+
+	// The node that never connected goes. Whether its release boots is not
+	// known, so the release does not wait. The node that was connected is
+	// kept, as after any renewal that failed.
+	assert!(fixture.ids(NodeState::Booting).is_empty());
+	assert_eq!(fixture.ids(NodeState::Ready), [first]);
+	assert!(fixture.harness.state().backoff.is_empty());
+}
+
+#[tokio::test]
+async fn a_node_whose_vm_is_gone_is_dropped_and_booted_again_with_no_delay() {
+	let fixture = Fixture::new().await;
+	let first = fixture.ready().await;
+
+	// Nothing renewed the VM's lease in time, as when the Engine was away
+	// for a while, and the VM is gone ten seconds after its node was ready.
+	fixture.advance(10_000);
+	fixture.lose_vm(&first);
+
+	// That says nothing about the release: the request boots a node.
+	fixture.connect_after(1);
+	fixture.scale_up().await.unwrap();
+	assert!(fixture.harness.state().backoff.is_empty());
+	let second = fixture.ids(NodeState::Ready);
+	assert_eq!(fixture.spawned(), [first, second[0].clone()]);
+}
+
+#[tokio::test]
 async fn the_lease_is_taken_before_the_spawn() {
 	let fixture = Fixture::new().await;
 	fixture.ready().await;
@@ -612,6 +692,43 @@ async fn a_vm_whose_spawn_fails_is_destroyed_and_the_scale_up_is_refused() {
 	assert_eq!(fixture.destroyed().len(), 1);
 	assert!(fixture.nodes().is_empty());
 	assert_eq!(fixture.pauses(), 0);
+}
+
+#[tokio::test]
+async fn a_vm_that_does_not_start_is_tried_again_after_the_first_delay_each_time() {
+	let fixture = Fixture::new().await;
+	let release = fixture.harness.state().active_release.unwrap();
+	// No VM starts, as while the release's package cannot be downloaded.
+	fixture.world.lock().unwrap().spawn_fails = true;
+	for attempt in 1..=6 {
+		let error = fixture.scale_up().await.unwrap_err();
+		assert_eq!(error_code(&error), "user.node_unavailable");
+		assert_eq!(fixture.spawned().len(), attempt);
+		// The app never ran, so the delay stays at its start.
+		assert_eq!(fixture.harness.state().backoff[&release].delay_ms, 5_000);
+		// A request inside the delay boots nothing.
+		fixture.advance(4_999);
+		fixture.scale_up().await.unwrap_err();
+		assert_eq!(fixture.spawned().len(), attempt);
+		fixture.advance(1);
+	}
+
+	// The VM starts again, and the next request has its node five seconds
+	// after the last failure at most.
+	fixture.world.lock().unwrap().spawn_fails = false;
+	fixture.ready().await;
+	assert_eq!(fixture.spawned().len(), 7);
+
+	// A release that had failed to boot keeps the delay it had reached.
+	let node = fixture.ids(NodeState::Ready).remove(0);
+	fixture.advance(10_000);
+	fixture.exit(&node, 1);
+	fixture.scale_up().await.unwrap_err();
+	assert_eq!(fixture.harness.state().backoff[&release].delay_ms, 10_000);
+	fixture.advance(10_000);
+	fixture.world.lock().unwrap().spawn_fails = true;
+	fixture.scale_up().await.unwrap_err();
+	assert_eq!(fixture.harness.state().backoff[&release].delay_ms, 10_000);
 }
 
 #[tokio::test]
@@ -1165,7 +1282,7 @@ async fn a_request_that_finds_no_node_waits_for_a_node_that_is_booting() {
 	// boots no third.
 	fixture.connect_after(3);
 	fixture.scale_up().await.unwrap();
-	assert_eq!(fixture.destroyed(), [first.clone()]);
+	assert_eq!(fixture.destroyed(), std::slice::from_ref(&first));
 	assert_eq!(fixture.ids(NodeState::Ready), std::slice::from_ref(&second));
 	assert_eq!(fixture.nodes().len(), 1);
 	assert_eq!(fixture.spawned(), [first, second]);

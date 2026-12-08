@@ -280,6 +280,7 @@ impl Harness {
 				engine_endpoint: "http://engine.test:6420".to_owned(),
 				release_url: Arc::new(|digest| Ok(format!("http://store.test/{digest}"))),
 				node_idle_exit_ms: 60_000,
+				node_replace_age_ms: crate::DEFAULT_NODE_REPLACE_AGE_MS as i64,
 				node_actor_hint: 900,
 				max_nodes: 4,
 				now_ms: Arc::new(move || now.load(Ordering::SeqCst)),

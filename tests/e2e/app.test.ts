@@ -241,7 +241,12 @@ test("delete removes an app whose actors are awake", async () => {
 		expect(new Set(infos.map((info) => info.node))).toEqual(
 			new Set([status.nodes[0].id]),
 		);
-		expect(await nodeVms(id)).toHaveLength(1);
+		// The Engine's actor list can be a moment behind on a busy machine.
+		await waitFor(
+			"the node's VM to be listed",
+			10_000,
+			async () => (await nodeVms(id)).length === 1,
+		);
 
 		// The Engine asks for a node again the moment the node goes, because
 		// its actors were awake. When it does depends on its timing, so the
@@ -304,6 +309,109 @@ test("delete removes an app whose actors are awake", async () => {
 		await expect(apps.get([id]).get()).rejects.toThrow();
 		const pool = await engine(`/pools/default?namespace=${namespace}`);
 		expect(pool.status).not.toBe(200);
+	} finally {
+		if (!deleted) await cleanUp(() => app.delete());
+	}
+});
+
+/** The ids of the logs actors of this app that are not destroyed. */
+async function logsActors(id: string): Promise<string[]> {
+	const ids: string[] = [];
+	let cursor: string | undefined;
+	do {
+		const query = new URLSearchParams({
+			namespace: "default",
+			name: "dynamicApps.logs",
+		});
+		if (cursor) query.set("cursor", cursor);
+		const { body } = await engine(`/actors?${query}`);
+		for (const actor of body.actors ?? []) {
+			if (actor.key === id && actor.destroy_ts == null) {
+				ids.push(actor.actor_id);
+			}
+		}
+		cursor = body.pagination?.cursor ?? undefined;
+	} while (cursor);
+	return ids;
+}
+
+test("delete removes an app whose first actor call is still booting its node", async () => {
+	const { id, app, namespace } = await createApp();
+	let deleted = false;
+	try {
+		// The call finds no node, and the Engine asks for one. It is not
+		// awaited: the app is deleted while its node boots.
+		const call = appClient(namespace)
+			.counter.getOrCreate(["a"])
+			.increment()
+			.then(
+				() => "answered",
+				() => "failed",
+			);
+		await waitFor(
+			"the app's node to be booting",
+			30_000,
+			async () => (await appStatus(app)).nodes.length === 1,
+			20,
+		);
+		const started = Date.now();
+		await app.delete();
+		deleted = true;
+		expect(Date.now() - started).toBeLessThan(15_000);
+
+		// The call ends, the node's VM goes and none comes back.
+		expect(await call).toBe("failed");
+		await waitFor(
+			"the VM of the app's node to be gone",
+			30_000,
+			async () => (await nodeVms(id)).length === 0,
+		);
+		await sleep(3000);
+		expect(await nodeVms(id)).toEqual([]);
+		await expect(apps.get([id]).get()).rejects.toThrow();
+		const pool = await engine(`/pools/default?namespace=${namespace}`);
+		expect(pool.status).not.toBe(200);
+	} finally {
+		if (!deleted) await cleanUp(() => app.delete());
+	}
+});
+
+test("delete empties the app's logs, and a line a node prints on its way out makes no second logs actor", async () => {
+	const { id, app, namespace } = await createApp();
+	let deleted = false;
+	try {
+		// An awake actor, whose sleep hook prints when the node is stopped.
+		expect(
+			await appClient(namespace).counter.getOrCreate(["a"]).increment(),
+		).toBe(1);
+		await waitFor(
+			"the app to have logs",
+			30_000,
+			async () => (await logsActors(id)).length === 1,
+		);
+		const [before] = await logsActors(id);
+
+		const deleting = Date.now();
+		await app.delete();
+		deleted = true;
+
+		// The node gets SIGTERM, its actor's sleep hook prints, and the line
+		// reaches Services after the delete has returned. It finds the logs
+		// actor that was there, emptied, and makes no other. That actor
+		// destroys itself six minutes later, which this test does not wait
+		// for.
+		const seen = new Set<string>();
+		for (let look = 0; look < 15; look++) {
+			for (const actor of await logsActors(id)) seen.add(actor);
+			await sleep(1000);
+		}
+		expect([...seen]).toEqual([before]);
+		const logs = services["dynamicApps.logs"].get([id]);
+		const { rows } = plain(await logs.read({ afterSeq: 0 }));
+		// The rows from before the delete went with it.
+		expect(
+			rows.filter((row: any) => Number(row.tsMs) < deleting - 1000),
+		).toEqual([]);
 	} finally {
 		if (!deleted) await cleanUp(() => app.delete());
 	}

@@ -471,6 +471,11 @@ fn a_failed_call_is_told_apart_by_its_code() {
 		error("action failed (user/app_deleting): app acme is being deleted, metadata=None"),
 		AppsError::NotFound
 	));
+	// `delete` has finished and the app's actor is on its way out.
+	assert!(matches!(
+		error("action failed (actor/destroying): An internal error occurred, metadata=None"),
+		AppsError::NotFound
+	));
 	assert!(matches!(
 		error("action failed (user/forbidden): the scale-up key is wrong, metadata=None"),
 		AppsError::Refused

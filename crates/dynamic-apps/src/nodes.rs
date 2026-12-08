@@ -33,9 +33,6 @@ const BACKOFF_MAX_MS: i64 = 300_000;
 const STABLE_MS: i64 = 60_000;
 /// The longest token the Engine mints.
 const NODE_TOKEN_SECONDS: u64 = 86_400;
-/// A node's replacement starts early enough that the node is gone before it
-/// is 23 hours old, an hour before its token ends.
-const REPLACE_AGE_MS: i64 = 23 * 3_600_000 - 2 * 60_000;
 /// How long a node's process gets after SIGTERM when its VM is destroyed.
 const SHUTDOWN_GRACE_MS: u32 = 15_000;
 /// The port an app serves HTTP on.
@@ -222,8 +219,8 @@ impl AppState {
 	}
 
 	/// Brings the nodes in line with the config and the clock, and returns
-	/// what that takes.
-	fn plan(&mut self, now: i64) -> Work {
+	/// what that takes. A node that is `replace_age_ms` old is replaced.
+	fn plan(&mut self, now: i64, replace_age_ms: i64) -> Work {
 		let mut work = Work::default();
 		// `delete` destroys the nodes of an app that is being deleted.
 		if self.created_at_ms.is_none() || self.deleting {
@@ -261,7 +258,7 @@ impl AppState {
 			// is replaced by one new node: the new one first.
 			while let Some(index) = self.nodes.iter().position(|node| {
 				node.live()
-					&& (node.generation != generation || now - node.born_ms >= REPLACE_AGE_MS)
+					&& (node.generation != generation || now - node.born_ms >= replace_age_ms)
 			}) {
 				let replaces = if self.nodes[index].state == NodeState::Booting {
 					// It runs no actor yet, so it just goes.
@@ -304,6 +301,10 @@ impl AppState {
 				(NodeState::Booting, Some(spawned), _) => {
 					if node.check_due(now - spawned) {
 						work.check_ready = true;
+						// Its VM is asked before it is given up.
+						if now - spawned >= GIVE_UP_MS {
+							work.renew.push(node.clone());
+						}
 					}
 				}
 				(NodeState::Draining, _, Some(draining)) => {
@@ -358,17 +359,34 @@ impl AppState {
 		}
 	}
 
-	/// A node's VM or process did not start.
+	/// A node's VM or process did not start, as when the release's package
+	/// could not be downloaded. The app never ran, so nothing says that the
+	/// release fails to boot: the next boot waits the release's delay, the
+	/// first one when it has none, and the delay does not grow.
 	fn boot_failed(&mut self, id: &str, now: i64) {
-		if let Some(index) = self.nodes.iter().position(|node| node.id == id) {
-			let node = self.nodes.remove(index);
-			self.back_off(&node.release, now);
-		}
+		let Some(index) = self.nodes.iter().position(|node| node.id == id) else {
+			return;
+		};
+		let node = self.nodes.remove(index);
+		let delay_ms = match self.backoff.get(&node.release) {
+			Some(backoff) if backoff.until_ms > now => return,
+			Some(backoff) => backoff.delay_ms,
+			None => BACKOFF_START_MS,
+		};
+		self.backoff.insert(
+			node.release,
+			Backoff {
+				delay_ms,
+				until_ms: now + delay_ms,
+			},
+		);
 	}
 
 	/// The Engine listed the pool's connected nodes. Returns the nodes given
-	/// up, whose VMs must be destroyed.
-	fn checked(&mut self, connected: &[String], now: i64) -> Vec<String> {
+	/// up, whose VMs must be destroyed. A node of `unasked`, whose VM did not
+	/// answer, is given up with no boot delay: nothing says its release
+	/// failed to boot.
+	fn checked(&mut self, connected: &[String], unasked: &[String], now: i64) -> Vec<String> {
 		let mut given_up = Vec::new();
 		let mut failed = Vec::new();
 		self.nodes.retain_mut(|node| {
@@ -385,7 +403,9 @@ impl AppState {
 				return true;
 			}
 			given_up.push(node.id.clone());
-			failed.push(node.release.clone());
+			if !unasked.contains(&node.id) {
+				failed.push(node.release.clone());
+			}
 			false
 		});
 		for release in failed {
@@ -427,7 +447,8 @@ impl AppState {
 			Process::ExitedCleanly if node.state == NodeState::Ready => {
 				self.backoff.remove(&node.release);
 			}
-			// A VM that started again says nothing about the release.
+			// A VM that started again or is gone says nothing about the
+			// release.
 			Process::Lost => {}
 			// A draining node's process was told to exit. Any other exit
 			// before the node was stable is a boot that failed.
@@ -470,10 +491,11 @@ enum Process {
 	Running,
 	/// It exited with code 0 and no signal, as a node does on its idle exit.
 	ExitedCleanly,
-	/// The VM has no record of it: the VM started again, as it does when its
-	/// Services process restarts.
+	/// Nothing tells how it ended. The VM has no record of it, because the VM
+	/// started again, as it does when its Services process restarts. Or the
+	/// VM is gone, because nothing renewed its lease in time.
 	Lost,
-	/// It crashed or was killed, or its VM is gone.
+	/// It crashed or was killed, as a node that was told to stop is.
 	Gone,
 }
 
@@ -631,7 +653,7 @@ impl App<'_> {
 				})
 				.cloned()
 				.collect();
-			self.renew(&looked).await;
+			let unasked = self.renew(&looked).await;
 			let state = self.store.get();
 			let mut changed = false;
 			for node in &looked {
@@ -662,7 +684,7 @@ impl App<'_> {
 			if changed {
 				continue;
 			}
-			let given_up = self.change_state(|state| state.checked(&connected, now));
+			let given_up = self.change_state(|state| state.checked(&connected, &unasked, now));
 			join_all(given_up.iter().map(|id| self.destroy_vm(id))).await;
 			if let Some(node) = live.iter().find(|node| connected.contains(&node.id)) {
 				tracing::debug!(
@@ -706,7 +728,8 @@ impl App<'_> {
 		tracing::debug!(step = "app.step_start", app_id = self.app_id, "cold path");
 		for _ in 0..MAX_ROUNDS {
 			let now = self.now();
-			let work = self.change_state(|state| state.plan(now));
+			let replace_age_ms = self.deps.node_replace_age_ms;
+			let work = self.change_state(|state| state.plan(now, replace_age_ms));
 			if work.is_empty() {
 				break;
 			}
@@ -743,11 +766,15 @@ impl App<'_> {
 			}
 		}))
 		.await;
+		// A node's VM is asked before the node can be given up, so one whose
+		// VM started again goes with no boot delay.
+		let unasked = self.renew(&work.renew).await;
 		if work.check_ready {
 			match self.connected_nodes().await {
 				Ok(connected) => {
 					let now = self.now();
-					let given_up = self.change_state(|state| state.checked(&connected, now));
+					let given_up =
+						self.change_state(|state| state.checked(&connected, &unasked, now));
 					if tracing::enabled!(tracing::Level::DEBUG) {
 						for node in &self.store.get().nodes {
 							if node.ready_ms == Some(now) {
@@ -773,14 +800,14 @@ impl App<'_> {
 				}
 			}
 		}
-		self.renew(&work.renew).await;
 	}
 
 	/// Renews each node's lease. A node whose VM is gone, or runs no process,
 	/// is removed. One whose VM did not answer is kept: a lease lasts three
-	/// renewals, so the next one asks again.
-	async fn renew(&self, nodes: &[Node]) {
-		join_all(nodes.iter().map(|node| async move {
+	/// renewals, so the next one asks again. Returns the nodes whose VMs did
+	/// not answer.
+	async fn renew(&self, nodes: &[Node]) -> Vec<String> {
+		let unasked = join_all(nodes.iter().map(|node| async move {
 			let process = match self.process(node).await {
 				Ok(process) => process,
 				Err(error) => {
@@ -790,7 +817,7 @@ impl App<'_> {
 						node_id = node.id,
 						"the node's lease was not renewed"
 					);
-					return;
+					return Some(node.id.clone());
 				}
 			};
 			let now = self.now();
@@ -803,8 +830,10 @@ impl App<'_> {
 				);
 				self.destroy_vm(&node.id).await;
 			}
+			None
 		}))
 		.await;
+		unasked.into_iter().flatten().collect()
 	}
 
 	/// Renews the lease of a node's VM and returns what the VM says about
@@ -818,7 +847,7 @@ impl App<'_> {
 			.await
 		{
 			Ok(lease) => lease,
-			Err(error) if vms::is_gone(&error) => return Ok(Process::Gone),
+			Err(error) if vms::is_gone(&error) => return Ok(Process::Lost),
 			Err(error) => return Err(error),
 		};
 		if lease["processes"].as_u64().unwrap_or(0) > 0 {
@@ -839,7 +868,7 @@ impl App<'_> {
 					node_id = node.id,
 					"node's processes were not listed"
 				);
-				return Ok(Process::Gone);
+				return Ok(Process::Lost);
 			}
 		};
 		let app = listed
