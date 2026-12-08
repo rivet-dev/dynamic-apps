@@ -16,7 +16,7 @@ const RETRY_AFTER: Duration = Duration::from_millis(200);
 const NODES_PAGE: u32 = 100;
 
 /// The pool settings Dynamic Apps owns. Sent whole on every put.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PoolConfig {
 	pub drain_on_version_upgrade: bool,
 	pub scale_up: ScaleUpConfig,

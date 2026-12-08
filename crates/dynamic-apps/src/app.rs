@@ -184,6 +184,10 @@ pub struct AppState {
 	/// action but `delete` is refused.
 	#[serde(default)]
 	pub deleting: bool,
+	/// The pool as Dynamic Apps last put it. Unset for an app made before
+	/// it was kept, which gets its pool put again at its next step.
+	#[serde(default)]
+	pub pool: Option<PoolConfig>,
 }
 
 impl AppState {
@@ -622,9 +626,42 @@ impl App<'_> {
 		let now = self.now();
 		let state = self.change_state(|state| {
 			state.created_at_ms = Some(now);
+			state.pool = Some(pool);
 			state.clone()
 		});
 		Ok(self.view(&state))
+	}
+
+	/// Puts the app's pool again when it differs from what was last put, as
+	/// after Services started with another actor hint or URL. An app whose
+	/// pool was put by an older build is put once. A put that fails is tried
+	/// again at the next step.
+	pub(crate) async fn converge_pool(&self) {
+		let state = self.store.get();
+		if state.created_at_ms.is_none() || state.deleting {
+			return;
+		}
+		let pool = self.pool_config(&state);
+		if state.pool.as_ref() == Some(&pool) {
+			return;
+		}
+		match self.deps.engine.put_pool(&self.namespace(), &pool).await {
+			Ok(()) => {
+				tracing::info!(
+					app_id = self.app_id,
+					hint = ?pool.scale_up.experimental_actors_per_node_hint,
+					"put the app's pool again with the current settings"
+				);
+				self.change_state(|state| state.pool = Some(pool));
+			}
+			Err(error) => {
+				tracing::warn!(
+					?error,
+					app_id = self.app_id,
+					"the app's pool was not put again"
+				)
+			}
+		}
 	}
 
 	pub(crate) async fn update(&self, input: ConfigInput) -> Result<AppView> {

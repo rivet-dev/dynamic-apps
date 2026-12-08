@@ -385,6 +385,42 @@ async fn an_actor_hint_of_zero_leaves_the_pool_without_one() {
 }
 
 #[tokio::test]
+async fn a_changed_actor_hint_reaches_an_existing_app_at_its_next_step() {
+	let mut harness = Harness::new();
+	harness.app().create(ConfigInput::default()).await.unwrap();
+	assert_eq!(harness.engine.pools.lock().unwrap().len(), 1);
+	// A step with the settings the pool was put with puts nothing.
+	harness.app().step().await;
+	assert_eq!(harness.engine.pools.lock().unwrap().len(), 1);
+
+	// Services starts again with another hint. The app's next step puts the
+	// pool again, once.
+	harness.deps.node_actor_hint = 100;
+	harness.app().step().await;
+	harness.app().step().await;
+	let pools = harness.engine.pools.lock().unwrap().clone();
+	assert_eq!(pools.len(), 2);
+	assert_eq!(
+		pools[1].scale_up.experimental_actors_per_node_hint,
+		Some(100)
+	);
+	assert_eq!(harness.state().pool.as_ref(), Some(&pools[1]));
+
+	// An app whose pool an older build put, without the hint, gets it too.
+	harness.store.change(&mut |state| state.pool = None);
+	harness.app().step().await;
+	let pools = harness.engine.pools.lock().unwrap().clone();
+	assert_eq!(pools.len(), 3);
+	assert_eq!(pools[2], pools[1]);
+
+	// An app that is being deleted is left alone.
+	harness.deps.node_actor_hint = 0;
+	harness.store.change(&mut |state| state.deleting = true);
+	harness.app().step().await;
+	assert_eq!(harness.engine.pools.lock().unwrap().len(), 3);
+}
+
+#[tokio::test]
 async fn create_refuses_reserved_env_keys() {
 	let harness = Harness::new();
 	for key in ["RIVET_TOKEN", "RIVETKIT_RUNTIME", "PORT", "NODE_ENV"] {

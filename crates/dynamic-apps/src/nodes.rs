@@ -852,6 +852,8 @@ impl App<'_> {
 		if self.store.get().deleting {
 			return None;
 		}
+		// Settings that changed since the pool was put reach the Engine.
+		self.converge_pool().await;
 		let started = self.now();
 		tracing::debug!(step = "app.step_start", app_id = self.app_id, "cold path");
 		for _ in 0..MAX_ROUNDS {
