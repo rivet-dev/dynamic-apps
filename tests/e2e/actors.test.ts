@@ -32,7 +32,7 @@ async function readyNode(app: any): Promise<any> {
 	});
 }
 
-test("an actor keeps state, sends events and runs its sleep hook across a drain and an activate", async () => {
+test("an actor keeps state, sends events and runs its sleep hook across an activate", async () => {
 	const { id, app, namespace, release } = await createApp();
 	const client = appClient(namespace);
 	const counter = client.counter.getOrCreate(["room"]);
@@ -48,45 +48,11 @@ test("an actor keeps state, sends events and runs its sleep hook across a drain 
 		const first = await readyNode(app);
 		expect((await counter.info()).node).toBe(first.id);
 
-		// The Engine asks for no nodes and names the node, as it does when an
-		// app has been idle. The node drains and its actor sleeps.
-		const { body } = await engine(`/pools/default?namespace=${namespace}`);
-		const drained = await fetch(body.pool.desired_nodes.url, {
-			method: "POST",
-			headers: { "Content-Type": "application/json" },
-			body: JSON.stringify({
-				namespace,
-				pool: "default",
-				desired_nodes: 0,
-				drain: [first.id],
-			}),
-		});
-		expect(drained.status).toBe(200);
-		expect(await drained.text()).toBe("");
-		await waitFor("the sleep hook to run", 60_000, async () => {
-			return (await sleepHooks(id)).length >= 1;
-		});
-		// The Engine may ask for a node again at once: it still counts the
-		// actor while the only node stops. So only the drained node must go.
-		await waitFor("the drained node to go", 60_000, async () => {
-			const { nodes } = await appStatus(app);
-			return !nodes.some((node: any) => node.id === first.id);
-		});
-
-		// The next call wakes the actor on a new node with its state.
-		expect(await counter.increment(1)).toBe(3);
-		const second = await readyNode(app);
-		expect(second.id).not.toBe(first.id);
-		expect(await counter.info()).toMatchObject({
-			count: 3,
-			slept: 1,
-			node: second.id,
-		});
-
-		// Activating a release replaces the node: the new one first.
+		// Activating a release replaces the node: the new one first. The
+		// actor sleeps on the old node and wakes on the new one.
 		const generation = (await appStatus(app)).generation;
 		await app.activate({ id: release });
-		const third = await waitFor(
+		const second = await waitFor(
 			"the node to be replaced",
 			120_000,
 			async () => {
@@ -94,50 +60,58 @@ test("an actor keeps state, sends events and runs its sleep hook across a drain 
 				return (
 					status.nodes.length === 1 &&
 					status.nodes[0].state === "ready" &&
-					status.nodes[0].id !== second.id &&
+					status.nodes[0].id !== first.id &&
 					status.nodes[0]
 				);
 			},
 		);
 		expect((await appStatus(app)).generation).toBe(generation + 1);
-		await waitFor("the second sleep hook to run", 60_000, async () => {
-			return (await sleepHooks(id)).length >= 2;
+		await waitFor("the sleep hook to run", 60_000, async () => {
+			return (await sleepHooks(id)).length >= 1;
 		});
 
 		// Events still arrive from the actor's new node.
 		const later: number[] = [];
 		const again = counter.connect();
 		again.on("count", (count: number) => later.push(Number(count)));
-		expect(await again.increment(1)).toBe(4);
+		expect(await again.increment(1)).toBe(3);
 		await waitFor(
 			"an event from the new node",
 			10_000,
 			() => later.length === 1,
 		);
-		expect(later).toEqual([4]);
+		expect(later).toEqual([3]);
 		await again.dispose();
 		expect(await counter.info()).toMatchObject({
-			count: 4,
-			slept: 2,
-			node: third.id,
+			count: 3,
+			slept: 1,
+			node: second.id,
 		});
 
-		// A wrong key changes nothing.
-		const refused = await fetch(
-			body.pool.desired_nodes.url.replace(/key=.*/, "key=wrong"),
-			{
+		// The Engine's request for a node carries the pool's key. With the
+		// node connected the request is answered at once, and a wrong or
+		// missing key is refused. What the Engine posts with it is not read.
+		const { body } = await engine(`/pools/default?namespace=${namespace}`);
+		const ask = (url: string) =>
+			fetch(url, {
 				method: "POST",
 				headers: { "Content-Type": "application/json" },
 				body: JSON.stringify({
 					namespace,
 					pool: "default",
-					desired_nodes: 0,
-					drain: [third.id],
+					actor_name: "counter",
+					actor_id: "none",
 				}),
-			},
-		);
-		expect(refused.status).toBe(403);
-		expect((await appStatus(app)).nodes[0].state).toBe("ready");
+			});
+		const taken = await ask(body.pool.scale_up.url);
+		expect(taken.status).toBe(200);
+		expect(await taken.text()).toBe("");
+		for (const key of ["key=wrong", "key=", ""]) {
+			const url = body.pool.scale_up.url.replace(/key=.*/, key);
+			expect((await ask(url)).status).toBe(403);
+		}
+		const status = await appStatus(app);
+		expect(status.nodes.map((node: any) => node.id)).toEqual([second.id]);
 	} finally {
 		await cleanUp(() => app.delete());
 	}

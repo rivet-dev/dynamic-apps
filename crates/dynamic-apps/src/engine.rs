@@ -18,34 +18,16 @@ const NODES_PAGE: u32 = 100;
 /// The pool settings Dynamic Apps owns. Sent whole on every put.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct PoolConfig {
-	pub slots_per_node: u32,
-	pub headroom_slots: u32,
 	pub drain_on_version_upgrade: bool,
-	pub desired_nodes: DesiredNodesConfig,
+	pub scale_up: ScaleUpConfig,
 }
 
-/// Where the Engine sends the node count it wants.
+/// Where the Engine asks for a node when an actor of the pool finds none, and
+/// how long it waits for the answer before it looks for a node again.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct DesiredNodesConfig {
+pub struct ScaleUpConfig {
 	pub url: String,
 	pub timeout_ms: u32,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
-pub struct Pool {
-	pub slots_per_node: Option<u32>,
-	#[serde(default)]
-	pub headroom_slots: u32,
-	pub desired_nodes: Option<DesiredNodesConfig>,
-	/// What the pool counts now. Absent while the Engine cannot count.
-	#[serde(skip)]
-	pub stats: Option<PoolStats>,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
-pub struct PoolStats {
-	pub nodes: u32,
-	pub actors: u32,
 }
 
 /// One node of a pool. `key` is the node's envoy key.
@@ -131,7 +113,6 @@ pub trait Engine: Send + Sync + 'static {
 	/// Creates the namespace. One that already exists is left as it is.
 	async fn create_namespace(&self, namespace: &str) -> Result<()>;
 	async fn put_pool(&self, namespace: &str, pool: &PoolConfig) -> Result<()>;
-	async fn get_pool(&self, namespace: &str) -> Result<Pool>;
 	async fn list_pool_nodes(&self, namespace: &str) -> Result<Vec<PoolNode>>;
 	/// Mints a token and returns it.
 	async fn create_token(&self, request: &TokenRequest) -> Result<String>;
@@ -254,26 +235,6 @@ impl Engine for EngineClient {
 		)
 		.await
 		.map(|_| ())
-	}
-
-	async fn get_pool(&self, namespace: &str) -> Result<Pool> {
-		#[derive(Deserialize)]
-		struct Response {
-			pool: Pool,
-			// The counts come beside the pool's settings, not inside them.
-			stats: Option<PoolStats>,
-		}
-		let response: Response = self
-			.send(
-				Method::GET,
-				&format!("/pools/{POOL}?{}", query(namespace)),
-				None,
-			)
-			.await?;
-		Ok(Pool {
-			stats: response.stats,
-			..response.pool
-		})
 	}
 
 	async fn list_pool_nodes(&self, namespace: &str) -> Result<Vec<PoolNode>> {

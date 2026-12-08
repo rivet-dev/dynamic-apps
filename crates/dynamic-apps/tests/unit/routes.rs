@@ -13,7 +13,7 @@ use crate::StatelessResponse;
 struct StubApps {
 	resolved: Mutex<Result<Resolved, &'static str>>,
 	resolves: AtomicUsize,
-	desired: Mutex<Vec<(String, SetDesiredNodes)>>,
+	scale_ups: Mutex<Vec<(String, ScaleUp)>>,
 }
 
 #[async_trait]
@@ -29,19 +29,21 @@ impl Apps for StubApps {
 		}
 	}
 
-	async fn set_desired_nodes(
-		&self,
-		app_id: &str,
-		input: SetDesiredNodes,
-	) -> Result<(), AppsError> {
+	async fn scale_up(&self, app_id: &str, input: ScaleUp) -> Result<(), AppsError> {
 		if input.key != "right-key" {
 			return Err(AppsError::Refused);
 		}
-		self.desired
+		self.scale_ups
 			.lock()
 			.unwrap()
 			.push((app_id.to_owned(), input));
-		Ok(())
+		match app_id {
+			"deleting" => Err(AppsError::NotFound),
+			"no-node" => Err(AppsError::NoNode(
+				"the node did not connect within 30000 ms".to_owned(),
+			)),
+			_ => Ok(()),
+		}
 	}
 }
 
@@ -93,7 +95,7 @@ fn fixture_with(stateless: StubStateless) -> Fixture {
 			generation: 3,
 		})),
 		resolves: AtomicUsize::new(0),
-		desired: Mutex::new(Vec::new()),
+		scale_ups: Mutex::new(Vec::new()),
 	});
 	let engine = Arc::new(StubEngine::default());
 	let stateless = Arc::new(stateless);
@@ -351,44 +353,60 @@ async fn an_app_that_opens_no_port_is_502() {
 }
 
 #[tokio::test]
-async fn the_desired_nodes_route_forwards_namespace_pool_desired_nodes_and_drain() {
+async fn the_scale_up_route_forwards_the_key_and_answers_as_the_app_does() {
 	let fixture = fixture();
-	let body =
-		r#"{"namespace":"dynamic-app-acme","pool":"default","desired_nodes":3,"drain":["a","b"]}"#;
-	let post = |key: &str| {
+	// What the Engine posts when an actor finds no node. The route reads
+	// none of it: the key in the URL names the app.
+	let body = r#"{"namespace":"dynamic-app-acme","pool":"default","actor_name":"counter","actor_id":"d97pbq1nyqxw1w5qdwz0iirbqiblh2"}"#;
+	let post = |app_id: &str, key: &str| {
 		Request::builder()
 			.method("POST")
-			.uri(format!("/apps/acme/desired-nodes?key={key}"))
+			.uri(format!("/apps/{app_id}/scale-up?key={key}"))
 			.header("content-type", "application/json")
 			.body(Body::from(body))
 			.unwrap()
 	};
 
-	let (status, _, answer) = fixture.send(post("right-key")).await;
+	// The answer comes when the app's actor says the node has connected.
+	let (status, _, answer) = fixture.send(post("acme", "right-key")).await;
 	assert_eq!(status, StatusCode::OK);
 	assert_eq!(answer, "");
-	let desired = fixture.apps.desired.lock().unwrap().clone();
-	assert_eq!(desired.len(), 1);
-	let (app_id, input) = &desired[0];
+	let scale_ups = fixture.apps.scale_ups.lock().unwrap().clone();
+	assert_eq!(scale_ups.len(), 1);
+	let (app_id, input) = &scale_ups[0];
 	assert_eq!(app_id, "acme");
 	assert_eq!(
 		serde_json::to_value(input).unwrap(),
-		json!({
-			"key": "right-key",
-			"namespace": "dynamic-app-acme",
-			"pool": "default",
-			"desiredNodes": 3,
-			"drain": ["a", "b"],
-		})
+		json!({ "key": "right-key" })
 	);
 
-	assert_eq!(fixture.send(post("wrong")).await.0, StatusCode::FORBIDDEN);
-	assert_eq!(fixture.apps.desired.lock().unwrap().len(), 1);
+	// A wrong key is refused by the app, and a missing one by the route.
+	for key in ["wrong", ""] {
+		assert_eq!(
+			fixture.send(post("acme", key)).await.0,
+			StatusCode::FORBIDDEN
+		);
+	}
+	assert_eq!(fixture.apps.scale_ups.lock().unwrap().len(), 1);
+	// An app that is being deleted is gone for the Engine too.
+	assert_eq!(
+		fixture.send(post("deleting", "right-key")).await.0,
+		StatusCode::NOT_FOUND
+	);
+	// A node that did not come up is told to the Engine, which looks for a
+	// node again all the same.
+	let (status, _, answer) = fixture.send(post("no-node", "right-key")).await;
+	assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+	assert_eq!(
+		serde_json::from_str::<Value>(&answer).unwrap(),
+		json!({
+			"code": "node_unavailable",
+			"message": "the node did not connect within 30000 ms",
+		})
+	);
 	// The route takes only POST.
 	assert_eq!(
-		fixture
-			.get("/apps/acme/desired-nodes?key=right-key", None)
-			.await,
+		fixture.get("/apps/acme/scale-up?key=right-key", None).await,
 		StatusCode::METHOD_NOT_ALLOWED
 	);
 }
@@ -411,9 +429,15 @@ fn a_failed_call_is_told_apart_by_its_code() {
 		AppsError::NotFound
 	));
 	assert!(matches!(
-		error("action failed (user/forbidden): the desired nodes key is wrong, metadata=None"),
+		error("action failed (user/forbidden): the scale-up key is wrong, metadata=None"),
 		AppsError::Refused
 	));
+	let AppsError::NoNode(reason) = error(
+		"action failed (user/node_unavailable): the node did not connect within 30000 ms, metadata=None",
+	) else {
+		panic!("a node that did not come up is told apart");
+	};
+	assert_eq!(reason, "the node did not connect within 30000 ms");
 	assert!(matches!(
 		error("action failed: 403 Forbidden"),
 		AppsError::Refused

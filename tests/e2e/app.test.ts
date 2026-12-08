@@ -16,14 +16,14 @@ import {
 
 const apps = services["dynamicApps.app"];
 
-test("create makes a namespace and a pool with slots and desired_nodes", async () => {
+test("create makes a namespace and a pool that asks Services to scale up", async () => {
 	const id = unique("e2e");
 	const app = apps.getOrCreate([id]);
 	try {
 		const created = plain(
 			await app.create({
 				env: { LOG_LEVEL: "info" },
-				scaling: { maxActorsPerNode: 10 },
+				vm: { memoryMb: 256 },
 			}),
 		);
 		expect(created).toMatchObject({
@@ -32,36 +32,42 @@ test("create makes a namespace and a pool with slots and desired_nodes", async (
 			generation: 0,
 			config: {
 				env: { LOG_LEVEL: "info" },
-				vm: { memoryMb: 128, network: "deny" },
-				scaling: { minNodes: 0, maxNodes: 8, maxActorsPerNode: 10 },
+				vm: { memoryMb: 256, network: "deny" },
 			},
 		});
 		expect(plain(await app.get())).toEqual(created);
 
+		// The Engine posts to this URL when an actor of the app finds no
+		// node, and waits this long for the answer.
 		const { status, body } = await engine(
 			`/pools/default?namespace=dynamic-app-${id}`,
 		);
 		expect(status).toBe(200);
 		expect(body.pool).toMatchObject({
-			slots_per_node: 10,
-			headroom_slots: 3,
 			drain_on_version_upgrade: true,
-			desired_nodes: { timeout_ms: 30_000 },
+			scale_up: { timeout_ms: 35_000 },
 		});
-		expect(body.pool.desired_nodes.url).toMatch(
+		expect(body.pool.scale_up.url).toMatch(
 			new RegExp(
-				`^${stack.servicesUrl}/dynamic-apps/v1/apps/${id}/desired-nodes\\?key=[0-9a-f]{64}$`,
+				`^${stack.servicesUrl}/dynamic-apps/v1/apps/${id}/scale-up\\?key=[0-9a-f]{64}$`,
 			),
 		);
+		// The settings of the multi-node design are gone.
+		await expect(app.update({ scaling: { maxNodes: 2 } })).rejects.toThrow();
 
-		// An update puts the pool again and keeps what it does not name.
-		const updated = plain(await app.update({ scaling: { minNodes: 0 } }));
-		expect(updated.config.env).toEqual({ LOG_LEVEL: "info" });
+		// An update keeps what it does not name. A changed `vm` raises the
+		// generation, which would replace a node if the app had one.
+		const updated = plain(await app.update({ vm: { network: "allow" } }));
+		expect(updated.config).toEqual({
+			env: { LOG_LEVEL: "info" },
+			vm: { memoryMb: 256, network: "allow" },
+		});
 		expect(plain(await app.update({})).config).toEqual(updated.config);
-		expect(plain(await app.status())).toMatchObject({
+		expect(plain(await app.status())).toEqual({
 			state: "empty",
+			activeRelease: null,
+			generation: 1,
 			nodes: [],
-			actors: 0,
 		});
 
 		await expect(app.create({})).rejects.toMatchObject({ code: "app_exists" });
@@ -211,62 +217,47 @@ test("delete removes the namespace", async () => {
 	});
 });
 
-test("delete removes an app whose actors are awake on several nodes", async () => {
-	// A node holds four actors, so ten need three nodes.
-	const { id, app, namespace } = await createApp({
-		scaling: { maxActorsPerNode: 4 },
-	});
+test("delete removes an app whose actors are awake", async () => {
+	const { id, app, namespace } = await createApp();
 	let deleted = false;
 	try {
 		const client = appClient(namespace);
 		const keys = Array.from({ length: 10 }, (_, index) => `k${index}`);
-		for (const key of keys) {
-			// A call that reaches a node as it fills is refused and made again.
-			await waitFor(
-				`actor ${key} to answer`,
-				60_000,
-				() => client.counter.getOrCreate([key]).increment(),
-				500,
-			);
-		}
-		// An actor sleeps after ten idle seconds. Calling it keeps it awake.
-		const nodes = await waitFor(
-			"ten awake actors on three ready nodes",
-			120_000,
-			async () => {
-				const infos = await Promise.all(
-					keys.map((key) => client.counter.get([key]).info()),
-				);
-				const nodes = new Set(infos.map((info) => info.node));
-				const status = await appStatus(app);
-				const ready = status.nodes.filter(
-					(node: any) => node.state === "ready",
-				);
-				return (
-					nodes.size >= 3 && ready.length >= 3 && status.actors === 10 && nodes
-				);
-			},
-			1000,
+		expect(
+			await Promise.all(
+				keys.map((key) => client.counter.getOrCreate([key]).increment()),
+			),
+		).toEqual(Array(10).fill(1));
+		// All ten are awake on the app's one node.
+		const infos = await Promise.all(
+			keys.map((key) => client.counter.get([key]).info()),
 		);
-		expect((await nodeVms(id)).length).toBeGreaterThanOrEqual(nodes.size);
+		const status = await appStatus(app);
+		expect(status.nodes).toHaveLength(1);
+		expect(new Set(infos.map((info) => info.node))).toEqual(
+			new Set([status.nodes[0].id]),
+		);
+		expect(await nodeVms(id)).toHaveLength(1);
 
-		// The Engine asks for the nodes again the moment they go, because
-		// their actors were awake. When it does depends on its timing, so the
+		// The Engine asks for a node again the moment the node goes, because
+		// its actors were awake. When it does depends on its timing, so the
 		// test sends the same request all through the delete.
 		const { body } = await engine(`/pools/default?namespace=${namespace}`);
 		const ask = async () => {
-			const response = await fetch(body.pool.desired_nodes.url, {
+			const response = await fetch(body.pool.scale_up.url, {
 				method: "POST",
 				headers: { "Content-Type": "application/json" },
 				body: JSON.stringify({
 					namespace,
 					pool: "default",
-					desired_nodes: nodes.size,
-					drain: [],
+					actor_name: "counter",
+					actor_id: "none",
 				}),
 			});
 			return response.status;
 		};
+		// While the node is connected the request is answered at once.
+		expect(await ask()).toBe(200);
 		const answers: number[] = [];
 		let asking = true;
 		const asks = (async () => {
@@ -293,7 +284,7 @@ test("delete removes an app whose actors are awake on several nodes", async () =
 
 		// No VM is left, and none comes back.
 		await waitFor(
-			"the VMs of the app's nodes to be gone",
+			"the VM of the app's node to be gone",
 			30_000,
 			async () => (await nodeVms(id)).length === 0,
 		);

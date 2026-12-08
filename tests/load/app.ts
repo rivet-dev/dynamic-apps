@@ -75,6 +75,17 @@ const counter = actor({
 			live,
 			peak,
 		}),
+		// The JavaScript heap of this process, which every actor of the node shares.
+		memory: () => {
+			const usage = process.memoryUsage();
+			const mb = (bytes: number) => Math.round((bytes / 1048576) * 10) / 10;
+			return {
+				heapUsedMb: mb(usage.heapUsed),
+				heapTotalMb: mb(usage.heapTotal),
+				externalMb: mb(usage.external),
+				rssMb: mb(usage.rss),
+			};
+		},
 		flood: (_c, seconds: number, bytesPerSecond: number) => {
 			startFlood(seconds, bytesPerSecond);
 			return true;

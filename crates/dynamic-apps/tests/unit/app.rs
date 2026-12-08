@@ -4,7 +4,7 @@ use std::sync::Mutex;
 use serde_json::Value;
 
 use super::*;
-use crate::engine::{Pool, PoolNode, PoolStats};
+use crate::engine::PoolNode;
 
 pub(crate) fn error_code(error: &anyhow::Error) -> String {
 	let error = rivet_error::RivetError::extract(error);
@@ -19,6 +19,8 @@ pub(crate) struct StubEngine {
 	pub(crate) tokens: Mutex<Vec<TokenRequest>>,
 	/// The keys the Engine lists as connected nodes.
 	pub(crate) connected: Mutex<Vec<String>>,
+	/// The keys the Engine still lists, of nodes that lost their connection.
+	pub(crate) disconnected: Mutex<Vec<String>>,
 	/// How many more times the Engine refuses to delete a namespace, as it
 	/// does while a node of it is connected.
 	pub(crate) delete_refusals: Mutex<u32>,
@@ -47,31 +49,24 @@ impl Engine for StubEngine {
 		Ok(())
 	}
 
-	async fn get_pool(&self, _namespace: &str) -> Result<Pool> {
-		Ok(Pool {
-			slots_per_node: Some(32),
-			headroom_slots: 8,
-			desired_nodes: None,
-			stats: Some(PoolStats {
-				nodes: 1,
-				actors: 7,
-			}),
-		})
-	}
-
 	async fn list_pool_nodes(&self, _namespace: &str) -> Result<Vec<PoolNode>> {
 		self.called("list_pool_nodes");
-		Ok(self
-			.connected
-			.lock()
-			.unwrap()
-			.iter()
-			.map(|key| PoolNode {
-				key: key.clone(),
-				connected: true,
-				stopping: false,
-			})
-			.collect())
+		let listed = |keys: &Mutex<Vec<String>>, connected: bool| {
+			keys.lock()
+				.unwrap()
+				.iter()
+				.map(|key| PoolNode {
+					key: key.clone(),
+					connected,
+					stopping: false,
+				})
+				.collect::<Vec<_>>()
+		};
+		Ok([
+			listed(&self.connected, true),
+			listed(&self.disconnected, false),
+		]
+		.concat())
 	}
 
 	async fn create_token(&self, request: &TokenRequest) -> Result<String> {
@@ -249,11 +244,18 @@ pub(crate) struct Harness {
 	pub(crate) releases: Arc<StubReleases>,
 	pub(crate) vms: Arc<StubVms>,
 	pub(crate) clock: Arc<AtomicI64>,
+	/// How often the app waited, which moves the clock by the wait.
+	pub(crate) pauses: Arc<AtomicI64>,
+	/// Called after each wait with how many there have been.
+	pub(crate) on_pause: OnPause,
 	pub(crate) deps: Deps,
-	pub(crate) store: MemStore,
+	pub(crate) store: Arc<MemStore>,
 	change: tokio::sync::Mutex<()>,
 	stepping: tokio::sync::Mutex<()>,
+	scaling: tokio::sync::Mutex<i64>,
 }
+
+pub(crate) type OnPause = Arc<Mutex<Option<Box<dyn Fn(i64) + Send + Sync>>>>;
 
 impl Harness {
 	pub(crate) fn new() -> Self {
@@ -266,6 +268,9 @@ impl Harness {
 		let vms = Arc::new(vms);
 		let clock = Arc::new(AtomicI64::new(1_000_000));
 		let now = clock.clone();
+		let pauses = Arc::new(AtomicI64::new(0));
+		let on_pause = OnPause::default();
+		let (paused_clock, paused, after_pause) = (clock.clone(), pauses.clone(), on_pause.clone());
 		Self {
 			deps: Deps {
 				engine: engine.clone(),
@@ -274,15 +279,29 @@ impl Harness {
 				services_url: "http://services.test/".to_owned(),
 				engine_endpoint: "http://engine.test:6420".to_owned(),
 				release_url: Arc::new(|digest| Ok(format!("http://store.test/{digest}"))),
+				node_idle_exit_ms: 60_000,
 				now_ms: Arc::new(move || now.load(Ordering::SeqCst)),
+				pause: Arc::new(move |ms| {
+					paused_clock.fetch_add(ms, Ordering::SeqCst);
+					let count = paused.fetch_add(1, Ordering::SeqCst) + 1;
+					if let Some(after_pause) = after_pause.lock().unwrap().as_ref() {
+						after_pause(count);
+					}
+					// Other requests of the test get their turn, as they do
+					// while a real wait lasts.
+					Box::pin(tokio::task::yield_now())
+				}),
 			},
 			engine,
 			releases,
 			vms,
 			clock,
-			store: MemStore(Mutex::new(AppState::default())),
+			pauses,
+			on_pause,
+			store: Arc::new(MemStore(Mutex::new(AppState::default()))),
 			change: tokio::sync::Mutex::new(()),
 			stepping: tokio::sync::Mutex::new(()),
+			scaling: tokio::sync::Mutex::new(0),
 		}
 	}
 
@@ -290,9 +309,10 @@ impl Harness {
 		App {
 			app_id: "acme",
 			deps: &self.deps,
-			store: &self.store,
+			store: &*self.store,
 			change: &self.change,
 			stepping: &self.stepping,
+			scaling: &self.scaling,
 		}
 	}
 
@@ -351,15 +371,6 @@ fn env(pairs: &[(&str, &str)]) -> ConfigInput {
 	}
 }
 
-fn scaling(change: impl FnOnce(&mut ScalingInput)) -> ConfigInput {
-	let mut scaling = ScalingInput::default();
-	change(&mut scaling);
-	ConfigInput {
-		scaling: Some(scaling),
-		..ConfigInput::default()
-	}
-}
-
 #[tokio::test]
 async fn create_refuses_reserved_env_keys() {
 	let harness = Harness::new();
@@ -398,14 +409,15 @@ async fn create_refuses_reserved_env_keys() {
 		]
 	);
 	let pool = harness.engine.pools.lock().unwrap()[0].clone();
-	assert_eq!((pool.slots_per_node, pool.headroom_slots), (32, 8));
 	assert!(pool.drain_on_version_upgrade);
-	assert_eq!(pool.desired_nodes.timeout_ms, 30_000);
-	let key = harness.state().desired_nodes_key;
+	// Longer than a scale-up request waits for its node, shorter than an
+	// actor's caller waits.
+	assert_eq!(pool.scale_up.timeout_ms, 35_000);
+	let key = harness.state().scale_up_key;
 	assert_eq!(key.len(), 64);
 	assert_eq!(
-		pool.desired_nodes.url,
-		format!("http://services.test/dynamic-apps/v1/apps/acme/desired-nodes?key={key}")
+		pool.scale_up.url,
+		format!("http://services.test/dynamic-apps/v1/apps/acme/scale-up?key={key}")
 	);
 
 	// An update is held to the same rule, and an app is made once.
@@ -426,18 +438,14 @@ async fn create_refuses_reserved_env_keys() {
 #[tokio::test]
 async fn config_values_are_bounded() {
 	let harness = Harness::new();
-	for input in [
-		scaling(|scaling| scaling.max_nodes = Some(0)),
-		scaling(|scaling| scaling.min_nodes = Some(9)),
-		scaling(|scaling| scaling.max_actors_per_node = Some(0)),
-		ConfigInput {
+	for memory_mb in [8, 4096] {
+		let input = ConfigInput {
 			vm: Some(VmInput {
-				memory_mb: Some(8),
+				memory_mb: Some(memory_mb),
 				network: None,
 			}),
 			..ConfigInput::default()
-		},
-	] {
+		};
 		let error = harness.app().create(input).await.unwrap_err();
 		assert_eq!(error_code(&error), "user.invalid_config");
 	}
@@ -620,38 +628,16 @@ async fn promotion_adopts_the_digest_without_a_build() {
 }
 
 #[tokio::test]
-async fn a_changed_max_actors_per_node_puts_the_pool_and_swaps_the_nodes() {
+async fn a_changed_env_or_vm_swaps_the_node_and_leaves_the_pool() {
 	let harness = Harness::new();
 	harness.app().create(ConfigInput::default()).await.unwrap();
 	harness.deploy("a", true).await;
 	assert_eq!(harness.state().generation, 1);
 
-	let app = harness
-		.app()
-		.update(scaling(|scaling| scaling.max_actors_per_node = Some(10)))
-		.await
-		.unwrap();
-	assert_eq!(app.config.scaling.max_actors_per_node, 10);
-	assert_eq!(app.config.scaling.max_nodes, 8, "the rest is kept");
-	let pools = harness.engine.pools.lock().unwrap().clone();
-	assert_eq!(pools.len(), 2);
-	assert_eq!((pools[1].slots_per_node, pools[1].headroom_slots), (10, 3));
-	assert_eq!(pools[1].desired_nodes, pools[0].desired_nodes);
-	// A connected node keeps its old slots, so the nodes are replaced.
-	assert_eq!(app.generation, 2);
-
-	// Other scaling changes put the pool and leave the nodes.
-	let app = harness
-		.app()
-		.update(scaling(|scaling| scaling.min_nodes = Some(1)))
-		.await
-		.unwrap();
-	assert_eq!(harness.engine.pools.lock().unwrap().len(), 3);
-	assert_eq!(app.generation, 2);
-
-	// A changed env or VM replaces the nodes without touching the pool.
+	// A connected node keeps the env and memory it started with, so the
+	// node is replaced. The pool is put once, by `create`.
 	let app = harness.app().update(env(&[("A", "1")])).await.unwrap();
-	assert_eq!(app.generation, 3);
+	assert_eq!(app.generation, 2);
 	let app = harness
 		.app()
 		.update(ConfigInput {
@@ -663,13 +649,13 @@ async fn a_changed_max_actors_per_node_puts_the_pool_and_swaps_the_nodes() {
 		})
 		.await
 		.unwrap();
-	assert_eq!(app.generation, 4);
+	assert_eq!(app.generation, 3);
 	assert_eq!(app.config.env["A"], "1");
-	assert_eq!(harness.engine.pools.lock().unwrap().len(), 3);
+	assert_eq!(harness.engine.pools.lock().unwrap().len(), 1);
 
 	// The same values again change nothing.
 	let app = harness.app().update(env(&[("A", "1")])).await.unwrap();
-	assert_eq!(app.generation, 4);
+	assert_eq!(app.generation, 3);
 }
 
 #[tokio::test]
@@ -735,7 +721,6 @@ async fn status_and_resolve_follow_the_active_release() {
 	let status = harness.app().status().await.unwrap();
 	assert_eq!(status.state, "idle");
 	assert_eq!(status.active_release.as_deref(), Some(id.as_str()));
-	assert_eq!(status.actors, 7);
 	let resolved = harness.app().resolve().unwrap();
 	assert_eq!(resolved.release, id);
 	assert_eq!(resolved.digest, "sha256:a");
@@ -822,10 +807,8 @@ fn actions_decode_from_the_arguments_clients_send() {
 	let update: Update = decode(json!([{
 		"env": { "A": "1" },
 		"vm": { "network": "allow" },
-		"scaling": { "minNodes": 1 },
 	}]));
 	assert_eq!(update.0.vm.unwrap().network, Some(Network::Allow));
-	assert_eq!(update.0.scaling.unwrap().min_nodes, Some(1));
 
 	let deploy: Deploy = decode(json!([{ "source": { "index.ts": "export {}" } }]));
 	assert!(deploy.source.unwrap().contains_key("index.ts"));

@@ -117,7 +117,7 @@ const count = await client.counter.getOrCreate(["room-1"]).increment(1);
 console.log(count); // 1
 ```
 
-The first call starts a node for the app's actors and waits for it. See
+The first call starts the app's node, which runs its actors, and waits for it. See
 [Actors and Tokens](/dynamic-apps/docs/actors) to reach actors from a browser.
 
 ## 6. Read its logs
@@ -131,5 +131,5 @@ for await (const row of apps.logs("my-app")) {
 ## Next steps
 
 - [Deploying and Releases](/dynamic-apps/docs/deploy): roll back, and reuse a build in another app.
-- [Scaling](/dynamic-apps/docs/scaling): set how many nodes an app may use.
+- [Scaling](/dynamic-apps/docs/scaling): how an app's node starts and stops.
 - [Limitations](/dynamic-apps/docs/limitations): what Dynamic Apps does not do yet.

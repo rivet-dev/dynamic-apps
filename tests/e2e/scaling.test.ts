@@ -4,19 +4,23 @@ import {
 	appStatus,
 	cleanUp,
 	createApp,
-	engine,
 	type Loose,
+	nodeVms,
 	plain,
 	poolNodes,
 	services,
+	stack,
 	type TestApp,
 	waitFor,
 } from "./helpers.ts";
+import { readLog } from "./stack.ts";
 
-// One app for the file: it starts cold, grows to three nodes and returns to
-// zero, in that order.
+// One app for the file: it starts cold, runs every actor on its one node,
+// returns to zero and starts again, in that order.
 let fixture: TestApp;
 let client: Loose;
+/** The node the first test boots, which leaves by itself later. */
+let first: string;
 
 beforeAll(async () => {
 	fixture = await createApp();
@@ -38,58 +42,57 @@ test("a cold app's first actor call boots one node and succeeds", async () => {
 		activeRelease: fixture.release,
 	});
 	expect(await poolNodes(fixture.namespace)).toEqual([]);
+	expect(await nodeVms(fixture.id)).toEqual([]);
 
-	// The actor waits for the node the Engine asks Services for.
+	// The actor finds no node, and the Engine asks Services for one. Its
+	// answer comes when the node has connected, so the call just succeeds.
 	expect(await client.counter.getOrCreate(["k0"]).increment()).toBe(1);
 
-	const status = await waitFor("the node to be ready", 60_000, async () => {
-		const status = await appStatus(fixture.app);
-		return ready(status).length === 1 && status;
-	});
+	// The node was ready before the call returned.
+	const status = await appStatus(fixture.app);
 	expect(status.state).toBe("running");
 	expect(status.nodes).toHaveLength(1);
-	expect(status.nodes[0].release).toBe(fixture.release);
-	expect(status.actors).toBe(1);
+	expect(status.nodes[0]).toMatchObject({
+		state: "ready",
+		release: fixture.release,
+	});
+	first = status.nodes[0].id;
 });
 
 test("the node list key equals the vm id", async () => {
-	const status = await appStatus(fixture.app);
 	const nodes = await poolNodes(fixture.namespace);
-	expect(nodes.map((node) => node.key)).toEqual([status.nodes[0].id]);
+	expect(nodes.map((node) => node.key)).toEqual([first]);
 	// The same id names the node's VM, which runs one process: the app.
-	const vm = services.agentOS.get([
-		"dynamic-apps",
-		fixture.id,
-		status.nodes[0].id,
-	]);
+	const vm = services.agentOS.get(["dynamic-apps", fixture.id, first]);
 	expect(plain(await vm.v1.vm.lease({})).processes).toBe(1);
+	expect(await nodeVms(fixture.id)).toEqual([
+		`dynamic-apps/${fixture.id}/${first}`,
+	]);
 	// The actor says which node it runs on.
 	const info = await client.counter.get(["k0"]).info();
-	expect(info.node).toBe(status.nodes[0].id);
+	expect(info.node).toBe(first);
 });
 
-test("sixty-five actors with maxActorsPerNode 32 run on three nodes", async () => {
+test("sixty-five actors all run on the one node", async () => {
 	const keys = Array.from({ length: 65 }, (_, index) => `k${index}`);
 	// An actor sleeps after ten idle seconds. Calling it keeps it awake.
 	const nodeOf = new Map<string, string>();
 	const touch = async (count: number) => {
-		for (let first = 0; first < count; first += 13) {
+		for (let start = 0; start < count; start += 13) {
 			await Promise.all(
-				keys.slice(first, Math.min(first + 13, count)).map(async (key) => {
+				keys.slice(start, Math.min(start + 13, count)).map(async (key) => {
 					nodeOf.set(key, (await client.counter.get([key]).info()).node);
 				}),
 			);
 		}
 	};
-	// Thirteen at a time: one burst of 65 creates is more than the Engine's
-	// debug build takes on a busy machine.
 	const counts: number[] = [];
-	for (let first = 0; first < 65; first += 13) {
-		await touch(first);
+	for (let start = 0; start < 65; start += 13) {
+		await touch(start);
 		counts.push(
 			...(await Promise.all(
 				keys
-					.slice(first, first + 13)
+					.slice(start, start + 13)
 					.map((key) => client.counter.getOrCreate([key]).increment()),
 			)),
 		);
@@ -97,36 +100,21 @@ test("sixty-five actors with maxActorsPerNode 32 run on three nodes", async () =
 	// `k0` was called before. Every other actor is new.
 	expect(counts).toEqual([2, ...Array(64).fill(1)]);
 
-	// The pool counts its actors as its nodes report in, a moment after an
-	// actor starts.
-	const status = await waitFor(
-		"three ready nodes that hold 65 actors",
-		120_000,
-		async () => {
-			await touch(65);
-			const status = await appStatus(fixture.app);
-			return ready(status).length === 3 && status.actors === 65 && status;
-		},
-		2000,
-	);
-	expect(status.nodes).toHaveLength(3);
-	// No node holds more than its slots.
+	// All 65 are awake at once, and every one is on the node that was there.
 	await touch(65);
-	const held = new Map<string, number>();
-	for (const node of nodeOf.values()) held.set(node, (held.get(node) ?? 0) + 1);
-	expect([...held.keys()].sort()).toEqual(
-		status.nodes.map((node: any) => node.id).sort(),
-	);
-	expect(Math.max(...held.values())).toBeLessThanOrEqual(32);
-	const { body } = await engine(
-		`/pools/default?namespace=${fixture.namespace}`,
-	);
-	expect(body.stats).toEqual({ nodes: 3, actors: 65 });
+	expect(nodeOf.size).toBe(65);
+	expect(new Set(nodeOf.values())).toEqual(new Set([first]));
+	const status = await appStatus(fixture.app);
+	expect(status.nodes.map((node: any) => [node.id, node.state])).toEqual([
+		[first, "ready"],
+	]);
+	expect(await nodeVms(fixture.id)).toHaveLength(1);
 });
 
-test("idle actors sleep, the nodes drain and the app returns to zero", async () => {
-	// The actors sleep after ten idle seconds. The Engine waits a minute
-	// before it asks for fewer nodes.
+test("idle actors sleep, the node exits by itself and the app returns to zero VMs", async () => {
+	// The actors sleep after ten idle seconds. A minute after the last one
+	// slept the node leaves the pool and its process exits. The app finds
+	// that at its next renewal of the VM's lease, at most thirty seconds on.
 	const status = await waitFor(
 		"the app to have no node",
 		240_000,
@@ -136,10 +124,20 @@ test("idle actors sleep, the nodes drain and the app returns to zero", async () 
 		},
 		3000,
 	);
-	expect(status).toMatchObject({ state: "idle", actors: 0 });
+	expect(status.state).toBe("idle");
 	expect(await poolNodes(fixture.namespace)).toEqual([]);
+	expect(await nodeVms(fixture.id)).toEqual([]);
 
-	// Each actor's sleep hook ran on the way down.
+	// Nothing told the node to stop: its process exited with code 0.
+	const dropped = readLog(stack, "services")
+		.split("\n")
+		.filter((line) => line.includes("the node's process is gone"));
+	expect(dropped.filter((line) => line.includes(first))).toHaveLength(1);
+	expect(dropped.find((line) => line.includes(first))).toContain(
+		"ExitedCleanly",
+	);
+
+	// Each actor's sleep hook ran before that.
 	const logs = services["dynamicApps.logs"].getOrCreate([fixture.id]);
 	const hooks = new Set<string>();
 	let afterSeq = 0;
@@ -152,16 +150,23 @@ test("idle actors sleep, the nodes drain and the app returns to zero", async () 
 		}
 	}
 	expect(hooks.size).toBe(65);
-
-	// The state outlives the nodes: a call boots one again.
-	expect(await client.counter.getOrCreate(["k1"]).increment()).toBe(2);
 });
 
-test("killing a node's process gets it replaced on the next call", async () => {
-	const before = await waitFor("one ready node", 60_000, async () => {
-		const status = await appStatus(fixture.app);
-		return ready(status).length === 1 && status.nodes[0];
-	});
+test("the next call boots a node again", async () => {
+	// The state outlives the node.
+	expect(await client.counter.getOrCreate(["k1"]).increment()).toBe(2);
+	const status = await appStatus(fixture.app);
+	expect(ready(status)).toHaveLength(1);
+	expect(status.nodes[0].id).not.toBe(first);
+	expect((await client.counter.get(["k1"]).info()).node).toBe(
+		status.nodes[0].id,
+	);
+	expect(await nodeVms(fixture.id)).toHaveLength(1);
+});
+
+test("killing the node's process gets it replaced on the next call", async () => {
+	const before = (await appStatus(fixture.app)).nodes[0];
+	expect(before.state).toBe("ready");
 	const vm = services.agentOS.get(["dynamic-apps", fixture.id, before.id]);
 	const [running] = plain(await vm.v1.process.list({})).filter(
 		(process: any) => process.running,
@@ -170,7 +175,8 @@ test("killing a node's process gets it replaced on the next call", async () => {
 
 	// The actor's state is in the Engine, so the call only needs a node. A
 	// killed process loses what its actors had not saved yet, which here is
-	// at most the last call.
+	// at most the last call. The Engine may take a moment to see that the
+	// node is gone, and until then a call fails.
 	const count = await waitFor(
 		"a call to succeed on a new node",
 		120_000,
@@ -180,10 +186,13 @@ test("killing a node's process gets it replaced on the next call", async () => {
 	expect(count).toBeGreaterThanOrEqual(2);
 	const after = await waitFor("the new node to be ready", 60_000, async () => {
 		const status = await appStatus(fixture.app);
-		return ready(status).length === 1 && status.nodes[0];
+		return ready(status).length === 1 && ready(status)[0];
 	});
 	expect(after.id).not.toBe(before.id);
 	expect((await client.counter.get(["k1"]).info()).node).toBe(after.id);
-	// The dead node's VM is gone.
+	// The dead node's VM is gone, and the app has one VM again.
 	await expect(vm.v1.vm.lease({})).rejects.toThrow();
+	expect(await nodeVms(fixture.id)).toEqual([
+		`dynamic-apps/${fixture.id}/${after.id}`,
+	]);
 });

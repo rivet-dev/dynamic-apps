@@ -13,9 +13,10 @@ now.
 2. **App code cannot call your server through Rivet.** There are no host
    functions. An app that needs your API calls it over the network, with
    `vm.network` set to `allow`.
-3. **Actors are placed by count, not by memory.** Rivet fills a node up to
-   `maxActorsPerNode` without looking at how much memory the actors use.
-   Choose a count that fits in `vm.memoryMb`. We recommend 128 MB VMs.
+3. **One node per app.** Every actor of an app runs in the same VM and
+   shares its memory. Rivet does not limit how many actors the node takes or
+   look at how much memory they use. Set `vm.memoryMb` for the actors you
+   expect to be awake at once.
 4. **HTTP VMs keep no state.** An app's HTTP server may run in several VMs,
    and an idle VM is stopped. Values kept in memory are not shared and do not
    last. Keep state in actors.
@@ -27,15 +28,13 @@ now.
 7. **Cold starts.** The first actor call to an idle app waits for a node to
    start. The first HTTP request for a release waits for a VM to start and to
    download the app.
-8. **Every actor counts the same** toward `maxActorsPerNode`, whether it is
-   busy or idle but awake.
-9. **A node that cannot run actors is not detected.** If an app's code starts
+8. **A node that cannot run actors is not detected.** If an app's code starts
    but its actors fail to start, Rivet keeps sending actors to that node.
-10. **Rivet updates move actors.** When Rivet Services is updated, every
-    app's actors sleep and wake on new nodes. State is kept and `onSleep`
-    runs. Connections reconnect.
-11. **No CPU limit per VM.** `vm.memoryMb` is the only resource setting.
-12. **Logs are best effort.** An app keeps a capped window of recent rows, and
+9. **Rivet updates move actors.** When Rivet Services is updated, every
+   app's actors sleep and wake on a new node. State is kept and `onSleep`
+   runs. Connections reconnect.
+10. **No CPU limit per VM.** `vm.memoryMb` is the only resource setting.
+11. **Logs are best effort.** An app keeps a capped window of recent rows, and
     lines past a VM's rate limit are dropped. See [Logs](/dynamic-apps/docs/logs).
 
 ## Other limits

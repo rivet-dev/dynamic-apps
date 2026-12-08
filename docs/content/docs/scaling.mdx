@@ -1,10 +1,10 @@
 ---
 title: "Scaling"
-description: "How an app's nodes start and stop, and the settings that bound them."
+description: "How an app's node starts and stops, and the settings of its VMs."
 ---
 
-An app's actors run on **nodes**. A node is a VM that runs the app's code.
-Rivet starts and stops nodes for you: an app nobody uses has none, and costs
+An app's actors run on one **node**: a VM that runs the app's code. Rivet
+starts and stops the node for you. An app nobody uses has none, and costs
 nothing to keep.
 
 ```ts
@@ -23,48 +23,39 @@ Set them with `create` or `update`. What you leave out keeps its value.
 
 ```ts
 const app = await apps.update("my-app", {
-  scaling: { minNodes: 1, maxNodes: 4, maxActorsPerNode: 64 },
   vm: { memoryMb: 256 },
 });
-console.log(app.config.scaling.maxNodes); // 4
+console.log(app.config.vm.memoryMb); // 256
 ```
 
 | Setting | Default | Allowed | What it does |
 | --- | --- | --- | --- |
-| `scaling.minNodes` | 0 | 0 to `maxNodes` | Nodes kept running when the app is idle. `0` lets the app scale to zero. |
-| `scaling.maxNodes` | 8 | 1 to 100 | The most nodes the app may run. |
-| `scaling.maxActorsPerNode` | 32 | 1 to 10,000 | How many awake actors one node holds. |
 | `vm.memoryMb` | 128 | 64 to 2,048 | Memory for the JavaScript heap of each VM. |
 | `vm.network` | `deny` | `allow`, `deny` | Whether the app's code may reach the internet. It can always reach Rivet. |
 
-Changing `maxActorsPerNode`, `vm` or `env` replaces the app's nodes: new nodes
-start first, then the old ones stop and their actors move over with their
-state.
+Changing `vm` or `env` replaces the app's node: a new node starts first, then
+the old one stops and its actors move over with their state.
 
 ## How an app scales
 
-1. **From zero.** The first actor call to an idle app starts a node. The call
-   waits for the node, then runs. This is the app's cold start.
-2. **Up.** Rivet starts another node before the running ones are full, so most
-   calls never wait. When every node is full, a new actor waits for the next
-   node.
-3. **At the limit.** With `maxNodes` nodes full, a new actor waits for room.
-   Its call fails with a timeout if no actor sleeps in time.
-4. **Down.** RivetKit puts an actor to sleep when it has been idle. About a
-   minute after nodes are no longer needed, Rivet stops them. Actors still on
-   a stopping node sleep, and their `onSleep` hook runs. An actor wakes with
-   its state on the next call, on any node.
+1. **From zero.** The first actor call to an idle app starts the node. The
+   call waits for the node, then runs. This is the app's cold start.
+2. **One node.** Every actor of the app runs on that node and shares its
+   memory. Set `vm.memoryMb` for the actors you expect to be awake at once.
+3. **To zero.** RivetKit puts an actor to sleep when it has been idle. About
+   a minute after the node's last actor went to sleep, the node stops. An
+   actor wakes with its state on the next call, which starts the node again.
 
-Rivet also replaces each node about once a day, the same way.
+Rivet also replaces a node that has run for about a day, the new node first.
 
-HTTP requests do not use nodes. They run on separate VMs that start on the
+HTTP requests do not use the node. They run on separate VMs that start on the
 first request and stop when idle. See [HTTP](/dynamic-apps/docs/http).
 
 ## See what is running
 
 ```ts
 const status = await apps.status("my-app");
-console.log(status.state, status.actors);
+console.log(status.state, status.nodes.length);
 for (const node of status.nodes) {
   console.log(node.id, node.state, node.release, node.ageMs);
 }
@@ -76,8 +67,8 @@ for (const node of status.nodes) {
 | --- | --- |
 | `empty` | The app has no active release. |
 | `idle` | No node is running. |
-| `starting` | Nodes are starting and none is ready yet. |
-| `running` | At least one node is ready. |
+| `starting` | The node is starting and is not ready yet. |
+| `running` | The node is ready. |
 
-A node's `state` is `booting`, `ready` or `draining`. `actors` counts the
-actors awake on the app's nodes.
+A node's `state` is `booting`, `ready` or `draining`. `nodes` holds two nodes
+for a moment while a new node replaces the old one.

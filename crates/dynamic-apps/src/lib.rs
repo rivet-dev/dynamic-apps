@@ -27,17 +27,24 @@ use rivetkit_client::Client;
 
 pub use app::{
 	ActorToken, AppActor, AppConfig, AppState, AppView, ConfigInput, Network, ReleaseView,
-	Resolved, Scaling, StatusView, VmConfig, MAX_RELEASES,
+	Resolved, StatusView, VmConfig, MAX_RELEASES,
 };
 pub use engine::{
-	DesiredNodesConfig, Engine, EngineClient, EngineError, Grant, GrantTarget, Pool, PoolConfig,
-	PoolNode, PoolStats, TokenRequest,
+	Engine, EngineClient, EngineError, Grant, GrantTarget, PoolConfig, PoolNode, ScaleUpConfig,
+	TokenRequest,
 };
 pub use logs::{LogBatch, LogEntry, LogRow, LogsActor};
 pub use names::{namespace, validate_app_id, APP_ACTOR, LOGS_ACTOR, POOL, RELEASE_ACTOR};
-pub use nodes::{Node, NodeState, SetDesiredNodes};
+pub use nodes::{Node, NodeState, ScaleUp};
 pub use release::{FileContent, Release, ReleaseActor, SourceFiles};
 pub use temp_store::TempS3Config;
+
+/// The default of `DynamicAppsConfig::node_idle_exit_ms`. An actor sleeps
+/// after its own idle timeout first, so a node lasts that long plus this
+/// after its last call. A minute keeps the VM through gaps between calls of
+/// up to a minute and a half with RivetKit's default actor sleep timeout, at
+/// the cost of one idle VM per app for that minute.
+pub const DEFAULT_NODE_IDLE_EXIT_MS: u64 = 60_000;
 
 const MESSAGE_BYTES: u32 = 1024 * 1024;
 const SOURCE_MESSAGE_BYTES: u32 = 8 * 1024 * 1024;
@@ -59,6 +66,9 @@ pub struct DynamicAppsConfig {
 	/// The namespace and pool the Dynamic Apps actors of Services run in.
 	pub services_namespace: String,
 	pub services_pool: String,
+	/// How long an app's node runs no actor before its process exits and its
+	/// VM goes. The app's next actor call boots it again.
+	pub node_idle_exit_ms: u64,
 	pub stateless: Arc<dyn StatelessHttp>,
 }
 

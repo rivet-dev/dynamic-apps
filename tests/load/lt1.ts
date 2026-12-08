@@ -1,7 +1,7 @@
-// LT1: a burst of actor creations into a cold app. With 200 creations the
-// app must grow to exactly the nodes it needs; with 300 it must stop at its
-// cap and fail the creations that do not fit.
-import { createClient } from "rivetkit/client";
+// LT1: a burst of actor creations into a cold app. The app has one node, so
+// every creation waits for that node's boot and then runs on it. With 200 and
+// with 300 creations the test records how the burst went and how much memory
+// the node's VM took.
 import {
 	appActors,
 	B_MS,
@@ -9,18 +9,14 @@ import {
 	check,
 	describeError,
 	finish,
+	nodeVms,
 	percentile,
 	poolNodes,
-	poolStats,
 	type RunResult,
-	refusals,
-	scrape,
 	sleep,
+	usage,
 	withApp,
 } from "./lib.ts";
-
-const SLOTS = 32;
-const MAX_NODES = 8;
 
 export function run(ctx: Context, creations: number): Promise<RunResult> {
 	return withApp(
@@ -29,7 +25,6 @@ export function run(ctx: Context, creations: number): Promise<RunResult> {
 			// The actors stay awake for the whole run, so the counts at the end
 			// are the counts of the burst.
 			env: { LOAD_SLEEP_MS: "300000" },
-			scaling: { minNodes: 0, maxNodes: MAX_NODES, maxActorsPerNode: SLOTS },
 		},
 		(app) => burst(ctx, app, creations),
 	);
@@ -40,26 +35,21 @@ async function burst(
 	app: string,
 	creations: number,
 ): Promise<RunResult> {
-	// DYNAMIC_APPS_LOAD_LT1_RETRY_TOKENS gives the client a larger retry
-	// budget than RivetKit's 100, for a run made to find a cause.
-	const tokens = process.env.DYNAMIC_APPS_LOAD_LT1_RETRY_TOKENS;
-	const client: any = tokens
-		? createClient({
-				endpoint: ctx.stack.endpoint,
-				token: ctx.stack.token,
-				namespace: `dynamic-app-${app}`,
-				poolName: "default",
-				retryBudget: { maxTokens: Number(tokens) },
-			})
-		: ctx.apps.client(app);
+	const client: any = ctx.apps.client(app);
 	const coldNodes = await poolNodes(ctx.stack, app);
-	const refusedBefore = refusals(await scrape(ctx.stack));
+	const coldVms = await nodeVms(ctx.stack, app);
 	const askedFrom = ctx.asked.length;
+	const usageBefore = usage(ctx.stack);
 
 	// Every node the app or the Engine ever lists, with when it was first seen.
 	const booted = new Map<string, number>();
 	const connected = new Map<string, number>();
+	// The memory of Services and its sidecar, which holds the node's VM.
+	const memory: Array<{ ms: number; servicesMb: number; sidecarMb: number }> =
+		[];
 	let watching = true;
+	// When the last look that found no node in the Engine's list was sent.
+	let notListedMs = 0;
 	const started = Date.now();
 	const watch = async (everyMs: number, look: () => Promise<void>) => {
 		while (watching) {
@@ -75,9 +65,21 @@ async function burst(
 			}
 		}),
 		watch(100, async () => {
-			for (const key of await poolNodes(ctx.stack, app)) {
+			const asked = Date.now() - started;
+			const keys = await poolNodes(ctx.stack, app);
+			// The Engine listed no node when this look was sent.
+			if (keys.length === 0 && connected.size === 0) notListedMs = asked;
+			for (const key of keys) {
 				if (!connected.has(key)) connected.set(key, Date.now() - started);
 			}
+		}),
+		watch(250, async () => {
+			const now = usage(ctx.stack);
+			memory.push({
+				ms: Date.now() - started,
+				servicesMb: now.servicesMb,
+				sidecarMb: now.sidecarMb,
+			});
 		}),
 	];
 
@@ -110,13 +112,17 @@ async function burst(
 	for (const call of failed) errors[call.error] = (errors[call.error] ?? 0) + 1;
 
 	// Each actor says which node it runs on, and that node's process says how
-	// many actors it ever held at once.
+	// many actors were awake in it at once.
 	const perNode = new Map<string, { actors: number; peak: number }>();
 	const infoErrors: string[] = [];
+	const infoStarted = Date.now();
+	const infoMs: number[] = [];
 	await Promise.all(
 		succeeded.map(async (call) => {
 			try {
+				const sent = Date.now();
 				const info = await client.counter.get([`a${call.index}`]).info();
+				infoMs.push(Date.now() - sent);
 				const node = perNode.get(info.node) ?? { actors: 0, peak: 0 };
 				node.actors += 1;
 				node.peak = Math.max(node.peak, Number(info.peak));
@@ -126,6 +132,7 @@ async function burst(
 			}
 		}),
 	);
+	const infoTookMs = Date.now() - infoStarted;
 	// What the Engine says of every actor, for the calls that failed.
 	const actors = await appActors(ctx.stack, app).catch(() => []);
 	const byKey = new Map(actors.map((actor) => [String(actor.key), actor]));
@@ -135,8 +142,8 @@ async function burst(
 			? "destroyed"
 			: actor.connectable_ts
 				? "connectable"
-				: actor.pending_allocation_ts
-					? "pending allocation"
+				: actor.pending_scale_up_ts
+					? "pending scale-up"
 					: actor.sleep_ts
 						? "asleep"
 						: "starting";
@@ -151,10 +158,9 @@ async function burst(
 			actor: actor && {
 				id: actor.actor_id,
 				createMs: actor.create_ts - started,
-				pendingAllocationMs:
-					actor.pending_allocation_ts && actor.pending_allocation_ts - started,
+				pendingScaleUpMs:
+					actor.pending_scale_up_ts && actor.pending_scale_up_ts - started,
 				connectableMs: actor.connectable_ts && actor.connectable_ts - started,
-				startMs: actor.start_ts && actor.start_ts - started,
 				sleepMs: actor.sleep_ts && actor.sleep_ts - started,
 			},
 		};
@@ -164,24 +170,32 @@ async function burst(
 	await sleep(1000);
 	watching = false;
 	await Promise.all(watchers);
-	const stats = await poolStats(ctx.stack, app);
-	const refused = refusals(await scrape(ctx.stack)) - refusedBefore;
+	const usageAfter = usage(ctx.stack);
+	const vms = await nodeVms(ctx.stack, app);
 
+	// The Engine asks once for each actor that found no node. Services
+	// answers each when the node has connected.
 	const asked = ctx.asked
 		.slice(askedFrom)
 		.filter((request) => request.app === app)
 		.map((request) => ({
 			ms: request.atMs - started,
-			desiredNodes: request.desiredNodes,
-			drain: request.drain.length,
+			answeredMs: request.answeredMs - started,
 			status: request.status,
 		}));
-	const highest = Math.max(0, ...asked.map((request) => request.desiredNodes));
+	const statuses: Record<string, number> = {};
+	for (const request of asked) {
+		statuses[request.status] = (statuses[request.status] ?? 0) + 1;
+	}
 	const latencies = succeeded.map((call) => call.ms);
 	const first = Math.min(...latencies);
 	const last = Math.max(...latencies);
 	const peak = Math.max(0, ...[...perNode.values()].map((node) => node.peak));
 	const most = Math.max(0, ...[...perNode.values()].map((node) => node.actors));
+	const sidecarPeakMb = Math.max(
+		0,
+		...memory.map((sample) => sample.sidecarMb),
+	);
 
 	const numbers = {
 		creations,
@@ -192,24 +206,55 @@ async function burst(
 		firstResponseMs: first,
 		p50Ms: percentile(latencies, 50),
 		p95Ms: percentile(latencies, 95),
+		p99Ms: percentile(latencies, 99),
 		maxMs: last,
 		lastFailureMs: Math.max(0, ...failed.map((call) => call.ms)),
-		desiredNodes: asked,
-		proxyRequests: asked.length,
-		highestDesiredNodes: highest,
+		scaleUpRequests: asked.length,
+		scaleUpStatuses: statuses,
+		scaleUpFirstSentMs: Math.min(...asked.map((request) => request.ms)),
+		scaleUpLastSentMs: Math.max(...asked.map((request) => request.ms)),
+		scaleUpFirstAnsweredMs: Math.min(
+			...asked.map((request) => request.answeredMs),
+		),
+		scaleUpLastAnsweredMs: Math.max(
+			...asked.map((request) => request.answeredMs),
+		),
 		nodesBooted: booted.size,
 		nodesConnected: connected.size,
 		nodeFirstSeenMs: [...booted.values()].sort((a, b) => a - b),
 		nodeConnectedMs: [...connected.values()].sort((a, b) => a - b),
+		nodeVmsAfterBurst: vms.length,
 		actorsPerNode: [...perNode.values()]
 			.map((node) => node.actors)
 			.sort((a, b) => b - a),
-		peakActorsOnANode: peak,
-		poolStats: stats,
-		nodeFullRefusals: refused,
+		peakActorsOnTheNode: peak,
+		// One action on each awake actor, all at once.
+		infoAllAtOnce: {
+			tookMs: infoTookMs,
+			p50Ms: percentile(infoMs, 50),
+			p95Ms: percentile(infoMs, 95),
+			p99Ms: percentile(infoMs, 99),
+		},
+		memory: {
+			sidecarBeforeMb: usageBefore.sidecarMb,
+			sidecarAfterMb: usageAfter.sidecarMb,
+			sidecarPeakMb,
+			servicesBeforeMb: usageBefore.servicesMb,
+			servicesAfterMb: usageAfter.servicesMb,
+			sidecarMbPerActor:
+				succeeded.length > 0
+					? Math.round(
+							((usageAfter.sidecarMb - usageBefore.sidecarMb) /
+								succeeded.length) *
+								1000,
+						) / 1000
+					: null,
+		},
+		cpuSeconds:
+			Math.round((usageAfter.cpuSeconds - usageBefore.cpuSeconds) * 100) / 100,
 		infoErrors,
 		nodesBeforeBurst: coldNodes.length,
-		clientRetryTokens: tokens ? Number(tokens) : "default (100)",
+		nodeVmsBeforeBurst: coldVms.length,
 		actorStatesAfterBurst: states,
 		failures,
 	};
@@ -217,73 +262,45 @@ async function burst(
 	const checks = [
 		check(
 			"the app was cold",
-			coldNodes.length === 0,
-			`${coldNodes.length} nodes before the burst`,
+			coldNodes.length === 0 && coldVms.length === 0,
+			`${coldNodes.length} nodes and ${coldVms.length} VMs before the burst`,
 		),
 		check(
 			"every call was sent within 1 s",
 			lastSentMs <= 1000,
 			`${lastSentMs} ms`,
 		),
+		check("0 errors", failed.length === 0, JSON.stringify(errors)),
 		check(
-			"no node ever held more than 32",
-			peak <= SLOTS && most <= SLOTS && infoErrors.length === 0,
-			`peak ${peak}, most at the end ${most}, ${infoErrors.length} actors did not answer`,
+			"exactly 1 node boots",
+			booted.size === 1 && connected.size === 1 && vms.length === 1,
+			`${booted.size} booted, ${connected.size} connected, ${vms.length} VMs`,
+		),
+		check(
+			`all ${creations} actors run on that node`,
+			most === creations && perNode.size === 1 && infoErrors.length === 0,
+			`${most} on the node, peak ${peak}, ${infoErrors.length} actors did not answer`,
+		),
+		check(
+			"every scale-up request was answered 200",
+			asked.length > 0 && asked.every((request) => request.status === 200),
+			`${asked.length} requests: ${JSON.stringify(statuses)}`,
+		),
+		check(
+			"no scale-up request was answered while the Engine listed no node",
+			asked.every((request) => request.answeredMs >= notListedMs),
+			`first answer at ${numbers.scaleUpFirstAnsweredMs} ms; the Engine listed no node at ${notListedMs} ms and the node by ${Math.min(...connected.values())} ms`,
+		),
+		check(
+			"first response within B + 3 s",
+			first <= B_MS + 3000,
+			`${first} ms against ${B_MS + 3000} ms`,
+		),
+		check(
+			"last response within 2B + 10 s and under 30 s",
+			last <= 2 * B_MS + 10_000 && last < 30_000,
+			`${last} ms against ${2 * B_MS + 10_000} ms`,
 		),
 	];
-	if (creations <= SLOTS * MAX_NODES) {
-		const needed = Math.ceil((creations + SLOTS / 4) / SLOTS);
-		checks.push(
-			check("0 errors", failed.length === 0, JSON.stringify(errors)),
-			check(
-				`highest desired_nodes is ${needed}`,
-				highest === needed,
-				`${highest}`,
-			),
-			check(
-				`exactly ${needed} nodes boot`,
-				booted.size === needed && connected.size === needed,
-				`${booted.size} booted, ${connected.size} connected`,
-			),
-			check(
-				"at most 14 requests reach the proxy",
-				asked.length <= 14,
-				`${asked.length}`,
-			),
-			check(
-				"first response within B + 3 s",
-				first <= B_MS + 3000,
-				`${first} ms against ${B_MS + 3000} ms`,
-			),
-			check(
-				"last response within 2B + 10 s and under 30 s",
-				last <= 2 * B_MS + 10_000 && last < 30_000,
-				`${last} ms against ${2 * B_MS + 10_000} ms`,
-			),
-		);
-	} else {
-		const allowed = failed.every(
-			(call) =>
-				call.error === "actor.no_nodes" ||
-				/timeout|timed out/i.test(call.error),
-		);
-		checks.push(
-			check(
-				`exactly ${MAX_NODES} nodes boot`,
-				booted.size === MAX_NODES && connected.size === MAX_NODES,
-				`${booted.size} booted, ${connected.size} connected`,
-			),
-			check(
-				`at least ${SLOTS * MAX_NODES} creations succeed`,
-				succeeded.length >= SLOTS * MAX_NODES,
-				`${succeeded.length}`,
-			),
-			check(
-				"the rest fail with actor.no_nodes or a timeout",
-				allowed,
-				JSON.stringify(errors),
-			),
-		);
-	}
 	return finish(checks, numbers);
 }

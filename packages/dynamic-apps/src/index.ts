@@ -24,14 +24,12 @@ export interface AppConfig {
 	/** Plain values every process of the app gets. They can be read back. */
 	env: Record<string, string>;
 	vm: { memoryMb: number; network: Network };
-	scaling: { minNodes: number; maxNodes: number; maxActorsPerNode: number };
 }
 
 /** Any part of an app's config. What is left out keeps its value. */
 export interface AppConfigInput {
 	env?: Record<string, string>;
 	vm?: Partial<AppConfig["vm"]>;
-	scaling?: Partial<AppConfig["scaling"]>;
 }
 
 export interface App {
@@ -39,7 +37,7 @@ export interface App {
 	config: AppConfig;
 	/** The release that serves the app, once one has been built. */
 	activeRelease: string | null;
-	/** Rises each time the app's nodes are replaced. */
+	/** Rises each time the app's node is replaced. */
 	generation: number;
 	createdAt: number;
 }
@@ -74,18 +72,17 @@ export interface ActorToken {
 }
 
 export interface AppStatus {
-	/** `empty` has no release, `idle` no node, `starting` no node ready yet. */
+	/** `empty` has no release, `idle` no node, `starting` a node not ready yet. */
 	state: "empty" | "idle" | "starting" | "running";
 	activeRelease: string | null;
 	generation: number;
+	/** The app's node. Two while a new node replaces the old one. */
 	nodes: Array<{
 		id: string;
 		state: "booting" | "ready" | "draining";
 		release: string;
 		ageMs: number;
 	}>;
-	/** Actors on the app's nodes right now. */
-	actors: number;
 }
 
 export interface LogRow {

@@ -17,19 +17,25 @@ import * as lt1 from "./lt1.ts";
 import * as lt2 from "./lt2.ts";
 import * as lt3 from "./lt3.ts";
 import * as lt4 from "./lt4.ts";
+import * as lt5 from "./lt5.ts";
 
 const TESTS: Record<
 	string,
-	{ engineEnv?: Record<string, string>; run: (ctx: any) => Promise<RunResult> }
+	{
+		servicesEnv?: Record<string, string>;
+		run: (ctx: any) => Promise<RunResult>;
+	}
 > = {
-	// 200 creations into a cold app.
+	// 200 creations into a cold app, which all land on its one node.
 	lt1: { run: (ctx) => lt1.run(ctx, 200) },
-	// 300 creations, past the cap of 8 nodes of 32.
-	"lt1-cap": { run: (ctx) => lt1.run(ctx, 300) },
+	// 300 creations: more than the eight nodes of 32 of the multi-node design held.
+	"lt1-300": { run: (ctx) => lt1.run(ctx, 300) },
 	lt2: { run: (ctx) => lt2.run(ctx) },
 	"lt3-stateless": { run: (ctx) => lt3.run(ctx, "stateless") },
 	"lt3-node": { run: (ctx) => lt3.run(ctx, "node") },
-	lt4: { engineEnv: lt4.ENGINE_ENV, run: (ctx) => lt4.run(ctx) },
+	lt4: { servicesEnv: lt4.SERVICES_ENV, run: (ctx) => lt4.run(ctx) },
+	// How many awake actors one node runs before it slows down or fails.
+	lt5: { run: (ctx) => lt5.run(ctx) },
 };
 
 const [name, runsArg] = process.argv.slice(2);
@@ -46,7 +52,7 @@ const stamp = new Date().toISOString().replace(/[-:]/g, "").slice(0, 15);
 const logs = join(import.meta.dirname, "results", `${name}-${stamp}-logs`);
 mkdirSync(logs, { recursive: true });
 
-const { ctx, stop } = await startStack({ engineEnv: test.engineEnv });
+const { ctx, stop } = await startStack({ servicesEnv: test.servicesEnv });
 const results: RunResult[] = [];
 let failure: unknown;
 try {

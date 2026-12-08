@@ -5,6 +5,8 @@ use async_trait::async_trait;
 use rivetkit_client::{Client, GetOptions, GetOrCreateOptions};
 use serde_json::{json, Value};
 
+use crate::error::remote_code;
+
 /// The name Services registers its VM actor under.
 pub(crate) const VM_ACTOR: &str = "agentOS";
 
@@ -47,6 +49,13 @@ impl Vms for ClientVms {
 		};
 		handle.action(action, vec![input]).await
 	}
+}
+
+/// Whether a call failed because the VM actor does not exist: it was
+/// destroyed, or its lease ran out. Any other failure says nothing about the
+/// VM.
+pub(crate) fn is_gone(error: &anyhow::Error) -> bool {
+	matches!(remote_code(error), Some((group, code, _)) if group == "actor" && code == "not_found")
 }
 
 /// What a command printed and how it ended.

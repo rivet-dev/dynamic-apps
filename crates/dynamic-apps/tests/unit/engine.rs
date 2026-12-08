@@ -71,18 +71,16 @@ async fn handle(
 
 fn pool_config() -> PoolConfig {
 	PoolConfig {
-		slots_per_node: 32,
-		headroom_slots: 8,
 		drain_on_version_upgrade: true,
-		desired_nodes: DesiredNodesConfig {
-			url: "http://services.internal/dynamic-apps/v1/apps/acme/desired-nodes?key=abc".into(),
-			timeout_ms: 30_000,
+		scale_up: ScaleUpConfig {
+			url: "http://services.internal/dynamic-apps/v1/apps/acme/scale-up?key=abc".into(),
+			timeout_ms: 35_000,
 		},
 	}
 }
 
 #[tokio::test]
-async fn the_engine_client_sends_the_pool_body_en1_expects() {
+async fn the_engine_client_sends_the_pool_body_the_engine_expects() {
 	let engine = StubEngine::start(|_| (200, json!({ "pool": {} }))).await;
 	engine
 		.client()
@@ -97,12 +95,10 @@ async fn the_engine_client_sends_the_pool_body_en1_expects() {
 			path: "/pools/default?namespace=dynamic-app-acme".into(),
 			authorization: Some("Bearer management-token".into()),
 			body: json!({
-				"slots_per_node": 32,
-				"headroom_slots": 8,
 				"drain_on_version_upgrade": true,
-				"desired_nodes": {
-					"url": "http://services.internal/dynamic-apps/v1/apps/acme/desired-nodes?key=abc",
-					"timeout_ms": 30000,
+				"scale_up": {
+					"url": "http://services.internal/dynamic-apps/v1/apps/acme/scale-up?key=abc",
+					"timeout_ms": 35000,
 				},
 			}),
 		}]
@@ -155,59 +151,34 @@ async fn a_token_request_carries_namespace_duration_and_grants() {
 }
 
 #[tokio::test]
-async fn the_pool_and_its_nodes_are_read_in_the_engines_shape() {
+async fn the_pools_nodes_are_read_in_the_engines_shape() {
 	let engine = StubEngine::start(|request| {
-		if request.path.starts_with("/pools/default/nodes") {
-			let node = |key: &str| json!({ "key": key, "connected": true, "stopping": false, "version": 3 });
-			if request.path.contains("cursor=next%2Fpage") {
-				(
-					200,
-					json!({ "nodes": [node("b")], "pagination": { "cursor": null } }),
-				)
-			} else {
-				(
-					200,
-					json!({ "nodes": [node("a")], "pagination": { "cursor": "next/page" } }),
-				)
-			}
+		let node = |key: &str, stopping: bool| json!({ "key": key, "connected": true, "stopping": stopping, "version": 3 });
+		if request.path.contains("cursor=next%2Fpage") {
+			(
+				200,
+				json!({ "nodes": [node("b", true)], "pagination": { "cursor": null } }),
+			)
 		} else {
 			(
 				200,
-				json!({
-					"pool": {
-						"name": "default",
-						"slots_per_node": 32,
-						"headroom_slots": 8,
-						"desired_nodes": { "url": "http://x/y", "timeout_ms": 30000 },
-					},
-					"stats": { "nodes": 2, "actors": 40 },
-				}),
+				json!({ "nodes": [node("a", false)], "pagination": { "cursor": "next/page" } }),
 			)
 		}
 	})
 	.await;
 	let client = engine.client();
 
-	let pool = client.get_pool("dynamic-app-acme").await.unwrap();
-	assert_eq!(pool.slots_per_node, Some(32));
-	assert_eq!(
-		pool.stats,
-		Some(PoolStats {
-			nodes: 2,
-			actors: 40
-		})
-	);
-
 	let nodes = client.list_pool_nodes("dynamic-app-acme").await.unwrap();
 	assert_eq!(
 		nodes
 			.iter()
-			.map(|node| node.key.as_str())
+			.map(|node| (node.key.as_str(), node.connected, node.stopping))
 			.collect::<Vec<_>>(),
-		["a", "b"]
+		[("a", true, false), ("b", true, true)]
 	);
 	assert_eq!(
-		engine.received()[1].path,
+		engine.received()[0].path,
 		"/pools/default/nodes?namespace=dynamic-app-acme&limit=100"
 	);
 }
@@ -257,7 +228,10 @@ async fn a_namespace_that_exists_is_created_without_error_and_a_missing_one_dele
 	client.create_namespace("dynamic-app-acme").await.unwrap();
 	client.delete_namespace("dynamic-app-acme").await.unwrap();
 	// Any other refusal is an error that names the Engine's code.
-	let error = client.get_pool("dynamic-app-acme").await.unwrap_err();
+	let error = client
+		.list_pool_nodes("dynamic-app-acme")
+		.await
+		.unwrap_err();
 	assert!(
 		is_engine_error(&error, "namespace", "not_found"),
 		"{error:#}"
@@ -280,7 +254,7 @@ async fn a_failed_request_is_retried_once() {
 
 	let error = engine
 		.client()
-		.get_pool("dynamic-app-acme")
+		.list_pool_nodes("dynamic-app-acme")
 		.await
 		.unwrap_err();
 	assert!(is_engine_error(&error, "core", "unavailable"), "{error:#}");

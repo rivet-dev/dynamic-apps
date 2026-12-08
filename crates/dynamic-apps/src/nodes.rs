@@ -1,14 +1,16 @@
-//! An app's nodes: the VMs that run its actors. The app actor boots them when
-//! the Engine asks for more, drains them when it asks for fewer, and replaces
-//! them when the release or their config changes.
+//! An app's node: the one VM that runs its actors. The Engine asks for it
+//! when an actor finds no node, and the app actor boots it and answers once
+//! it has connected. The node's process exits by itself after it has run no
+//! actor for a while, so an idle app has no VM. The app actor also replaces
+//! the node when the release or its config changes.
 
 use anyhow::{bail, Context, Result};
 use futures_util::future::join_all;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
-use crate::app::{App, AppState, Network, Scaling};
-use crate::engine::{Grant, GrantTarget, TokenRequest};
+use crate::app::{App, AppState, Network};
+use crate::engine::{Grant, GrantTarget, PoolNode, TokenRequest};
 use crate::error::user_error;
 use crate::names::{LOGS_ACTOR, POOL};
 use crate::release::{Release, PACKAGE_NAME};
@@ -18,8 +20,9 @@ use crate::vms;
 const LEASE_MS: u64 = 90_000;
 const RENEW_EVERY_MS: i64 = 30_000;
 /// After its process is spawned, a node is looked for in the pool at these
-/// times. One still missing at the last is given up. A draining node's
-/// process is given the same times to exit.
+/// times, and a scale-up request that waits for it looks at its process then.
+/// One still missing at the last is given up. A draining node's process is
+/// given the same times to exit.
 const CHECKS_MS: [i64; 5] = [2_000, 5_000, 10_000, 20_000, 30_000];
 const GIVE_UP_MS: i64 = CHECKS_MS[CHECKS_MS.len() - 1];
 const BACKOFF_START_MS: i64 = 5_000;
@@ -37,6 +40,17 @@ const SHUTDOWN_GRACE_MS: u32 = 15_000;
 pub(crate) const APP_PORT: u16 = 3000;
 /// The most rounds of work one step does before it waits for the next tick.
 const MAX_ROUNDS: usize = 8;
+/// How long a scale-up request waits for the node to connect before it
+/// answers that there is none.
+const SCALE_UP_WAIT_MS: i64 = 30_000;
+/// How long the Engine waits for the answer to a scale-up request. Longer
+/// than `SCALE_UP_WAIT_MS`, so the request's own answer ends the Engine's
+/// wait, and shorter than the 45 s an actor's caller waits, so an actor
+/// whose node connects last still has time to start.
+pub(crate) const SCALE_UP_TIMEOUT_MS: u32 = 35_000;
+/// How often a scale-up request asks the Engine whether the node has
+/// connected. Nothing tells Dynamic Apps when it does.
+const CONNECT_POLL_MS: i64 = 50;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -82,26 +96,13 @@ pub struct Backoff {
 	pub until_ms: i64,
 }
 
-/// What the Engine last asked for and the app has not acted on yet.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct Asked {
-	pub desired_nodes: u32,
-	pub drain: Vec<String>,
-}
-
-/// The Engine's request to an app's desired nodes URL, with the URL's key.
+/// The Engine's request to an app's scale-up URL: the URL's key. What the
+/// Engine posts with it names the actor that found no node, which changes
+/// nothing: every actor of an app shares the app's one node.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct SetDesiredNodes {
+pub struct ScaleUp {
 	pub key: String,
-	/// The namespace and pool the count is for, as the Engine sent them.
-	pub namespace: String,
-	pub pool: String,
-	pub desired_nodes: u32,
-	/// Node keys, the one with the fewest actors first.
-	#[serde(default)]
-	pub drain: Vec<String>,
 }
 
 /// The key of the `agentOS` actor that is this node's VM.
@@ -139,12 +140,9 @@ impl Work {
 }
 
 impl AppState {
-	/// The nodes that count toward what the Engine asked for.
-	fn live(&self) -> usize {
-		self.nodes
-			.iter()
-			.filter(|node| node.state != NodeState::Draining && !node.retiring)
-			.count()
+	/// The app's node: the one that is neither draining nor being replaced.
+	fn live_node(&self) -> Option<&Node> {
+		self.nodes.iter().find(|node| node.live())
 	}
 
 	fn add_node(&mut self, now: i64) {
@@ -167,8 +165,8 @@ impl AppState {
 		});
 	}
 
-	/// Doubles the release's boot delay, from 5 s up to 5 min. Nodes that
-	/// fail together count once.
+	/// Doubles the release's boot delay, from 5 s up to 5 min. A failure
+	/// while the delay runs does not raise it again.
 	fn back_off(&mut self, release: &str, now: i64) {
 		let delay_ms = match self.backoff.get(release) {
 			Some(backoff) if backoff.until_ms > now => return,
@@ -182,43 +180,6 @@ impl AppState {
 				until_ms: now + delay_ms,
 			},
 		);
-	}
-
-	/// Takes what the Engine asked for: boots up to the count, and drains
-	/// down to it only nodes the Engine named.
-	fn want(&mut self, asked: &Asked, now: i64) {
-		if self.active_release.is_none() {
-			return;
-		}
-		let Scaling {
-			min_nodes,
-			max_nodes,
-			..
-		} = self.config.scaling;
-		let target = asked.desired_nodes.clamp(min_nodes, max_nodes) as usize;
-		while self.live() < target {
-			self.add_node(now);
-		}
-		let ready = |node: &Node| node.state == NodeState::Ready && !node.retiring;
-		let mut excess = self
-			.nodes
-			.iter()
-			.filter(|node| ready(node))
-			.count()
-			.saturating_sub(target);
-		for id in &asked.drain {
-			if excess == 0 {
-				break;
-			}
-			if let Some(node) = self
-				.nodes
-				.iter_mut()
-				.find(|node| node.id == *id && ready(node))
-			{
-				node.drain(now);
-				excess -= 1;
-			}
-		}
 	}
 
 	/// Brings the nodes in line with the config and the clock, and returns
@@ -241,22 +202,17 @@ impl AppState {
 			// A node of an older generation, or near the end of its token,
 			// is replaced: the new one first.
 			let generation = self.generation;
-			let mut replacements = 0;
-			self.nodes.retain_mut(|node| {
-				let stale = node.generation != generation || now - node.born_ms >= REPLACE_AGE_MS;
-				if !stale || node.retiring || node.state == NodeState::Draining {
-					return true;
-				}
-				replacements += 1;
-				if node.state == NodeState::Booting {
-					// It runs no actor yet, so it just goes.
-					work.destroy.push(node.id.clone());
-					return false;
-				}
-				node.retiring = true;
-				true
+			let stale = self.nodes.iter().position(|node| {
+				node.live()
+					&& (node.generation != generation || now - node.born_ms >= REPLACE_AGE_MS)
 			});
-			for _ in 0..replacements {
+			if let Some(index) = stale {
+				if self.nodes[index].state == NodeState::Booting {
+					// It runs no actor yet, so it just goes.
+					work.destroy.push(self.nodes.remove(index).id);
+				} else {
+					self.nodes[index].retiring = true;
+				}
 				self.add_node(now);
 			}
 		}
@@ -272,13 +228,6 @@ impl AppState {
 				if node.retiring && node.state == NodeState::Ready {
 					node.drain(now);
 				}
-			}
-		}
-
-		// minNodes holds whatever the Engine asks for.
-		if self.active_release.is_some() {
-			while self.live() < self.config.scaling.min_nodes as usize {
-				self.add_node(now);
 			}
 		}
 
@@ -338,6 +287,16 @@ impl AppState {
 			node.pid = Some(pid);
 			node.checks = 0;
 		}
+		// The boot took the VM's lease, so its first renewal is a whole
+		// interval away. Beside another node the renewals keep their times.
+		let leased = self
+			.nodes
+			.iter()
+			.filter(|node| node.spawned_ms.is_some())
+			.count();
+		if leased == 1 {
+			self.renewed_ms = now;
+		}
 	}
 
 	/// A node's VM or process did not start.
@@ -376,14 +335,14 @@ impl AppState {
 		given_up
 	}
 
-	/// A VM answered its lease renewal with a running process, or did not.
-	/// Returns whether the node was removed.
-	fn renewed(&mut self, id: &str, alive: bool, now: i64) -> bool {
+	/// A VM answered its lease renewal with what became of the app's
+	/// process. Returns whether the node was removed.
+	fn renewed(&mut self, id: &str, process: Process, now: i64) -> bool {
 		let Some(index) = self.nodes.iter().position(|node| node.id == id) else {
 			return false;
 		};
 		let stable = |node: &Node| node.ready_ms.is_some_and(|ready| now - ready >= STABLE_MS);
-		if alive {
+		if process == Process::Running {
 			let node = &self.nodes[index];
 			if node.state == NodeState::Ready && stable(node) {
 				self.backoff.remove(&node.release);
@@ -391,10 +350,20 @@ impl AppState {
 			return false;
 		}
 		let node = self.nodes.remove(index);
-		// A draining node's process was told to exit. Any other exit before
-		// the node was stable is a boot that failed.
-		if node.state != NodeState::Draining && !stable(&node) {
-			self.back_off(&node.release, now);
+		match process {
+			// The node connected and then left by itself, as on its idle
+			// exit: its release boots.
+			Process::ExitedCleanly if node.state == NodeState::Ready => {
+				self.backoff.remove(&node.release);
+			}
+			// A VM that started again says nothing about the release.
+			Process::Lost => {}
+			// A draining node's process was told to exit. Any other exit
+			// before the node was stable is a boot that failed.
+			_ if node.state != NodeState::Draining && !stable(&node) => {
+				self.back_off(&node.release, now);
+			}
+			_ => {}
 		}
 		true
 	}
@@ -424,7 +393,25 @@ impl AppState {
 	}
 }
 
+/// What a node's VM says about the app's process.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Process {
+	Running,
+	/// It exited with code 0 and no signal, as a node does on its idle exit.
+	ExitedCleanly,
+	/// The VM has no record of it: the VM started again, as it does when its
+	/// Services process restarts.
+	Lost,
+	/// It crashed or was killed, or its VM is gone.
+	Gone,
+}
+
 impl Node {
+	/// Whether this is the app's node, as opposed to one on its way out.
+	fn live(&self) -> bool {
+		self.state != NodeState::Draining && !self.retiring
+	}
+
 	fn drain(&mut self, now: i64) {
 		self.state = NodeState::Draining;
 		self.draining_ms = Some(now);
@@ -442,70 +429,184 @@ fn checks_passed(waited: i64) -> u8 {
 	CHECKS_MS.iter().filter(|at| waited >= **at).count() as u8
 }
 
+/// The keys of the listed nodes that are connected and not stopping.
+fn connected_keys(nodes: &[PoolNode]) -> Vec<String> {
+	nodes
+		.iter()
+		.filter(|node| node.connected && !node.stopping)
+		.map(|node| node.key.clone())
+		.collect()
+}
+
 impl App<'_> {
-	/// The Engine says how many nodes the app's pool needs. The next step
-	/// acts on it. An app that is being deleted refuses, and boots nothing.
-	pub(crate) fn set_desired_nodes(&self, input: SetDesiredNodes) -> Result<()> {
+	/// The Engine found no node for one of the app's actors. Makes sure the
+	/// app's node is connected, booting it when there is none, and returns
+	/// once the Engine lists it. Requests that arrive together share one
+	/// boot. An app that is being deleted refuses, and boots nothing.
+	pub(crate) async fn scale_up(&self, input: ScaleUp) -> Result<()> {
+		let arrived = self.now();
 		let state = self.created()?;
-		if !same_bytes(input.key.as_bytes(), state.desired_nodes_key.as_bytes()) {
-			return Err(user_error("forbidden", "the desired nodes key is wrong"));
+		if !same_bytes(input.key.as_bytes(), state.scale_up_key.as_bytes()) {
+			return Err(user_error("forbidden", "the scale-up key is wrong"));
 		}
-		if input.namespace != self.namespace() || input.pool != POOL {
-			return Err(user_error(
-				"invalid_pool",
-				format!(
-					"pool {} of namespace {} is not this app's",
-					input.pool, input.namespace
-				),
-			));
+		tracing::debug!(step = "app.scale_up", app_id = self.app_id, "cold path");
+
+		// One request at a time looks after the node. The lock holds when the
+		// Engine was last seen to list it.
+		let mut connected_ms = self.scaling.lock().await;
+		// The node connected after the Engine found none for this request,
+		// so the Engine's next look finds it.
+		if arrived <= *connected_ms {
+			return Ok(());
 		}
-		let desired_nodes = input.desired_nodes;
-		self.change_state(|state| {
-			state.asked = Some(Asked {
-				desired_nodes: input.desired_nodes,
-				drain: input.drain,
-			});
-		});
-		tracing::debug!(
-			step = "app.set_desired_nodes",
-			app_id = self.app_id,
-			desired_nodes,
-			"cold path"
-		);
+		self.ensure_node(arrived + SCALE_UP_WAIT_MS).await?;
+		*connected_ms = self.now();
 		Ok(())
+	}
+
+	/// Boots the app's node when there is none and waits, until `deadline`,
+	/// for the Engine to list it. A node that was connected and whose process
+	/// has exited is dropped and booted again. One whose process exits before
+	/// it connects is a boot that failed, and ends the wait.
+	async fn ensure_node(&self, deadline: i64) -> Result<()> {
+		let unavailable = |reason: String| user_error("node_unavailable", reason);
+		loop {
+			// `delete` may have started while this request waited.
+			let state = self.created()?;
+			let now = self.now();
+			let Some(release) = state.active_release.clone() else {
+				return Err(user_error(
+					"no_active_release",
+					format!("app {} has no active release", self.app_id),
+				));
+			};
+			let Some(node) = state.live_node().cloned() else {
+				// Nothing boots without a request, so a release that failed
+				// to boot waits here and not in the state.
+				let waiting = state
+					.backoff
+					.get(&release)
+					.is_some_and(|backoff| now < backoff.until_ms);
+				if waiting {
+					return Err(unavailable(format!(
+						"release {release} failed to boot and is not booted again yet"
+					)));
+				}
+				self.change_state(|state| {
+					if state.live_node().is_none() {
+						state.add_node(now);
+					}
+				});
+				continue;
+			};
+
+			if node.spawned_ms.is_none() {
+				self.step().await;
+				// A node that was not spawned and is still there waits for
+				// its release's boot delay.
+				let waiting = self
+					.store
+					.get()
+					.nodes
+					.iter()
+					.any(|other| other.id == node.id && other.spawned_ms.is_none());
+				if waiting {
+					return Err(unavailable(format!(
+						"release {} failed to boot and is not booted again yet",
+						node.release
+					)));
+				}
+				continue;
+			}
+
+			let listed = self
+				.deps
+				.engine
+				.list_pool_nodes(&self.namespace())
+				.await
+				.context("list the pool's nodes")?;
+			let connected = connected_keys(&listed);
+			let now = self.now();
+			// A node that is not connected may have no process any more. One
+			// that was connected has exited, on its idle exit or a crash, or
+			// is about to. One that is booting is looked at as each of
+			// `CHECKS_MS` passes. A node whose process is gone is dropped
+			// here, and the next round boots another or tells why not.
+			let spawned = node.spawned_ms.unwrap_or(now);
+			let look = node.state == NodeState::Ready || node.check_due(now - spawned);
+			if look && !connected.contains(&node.id) {
+				self.renew(std::slice::from_ref(&node)).await;
+				let dropped = !self
+					.store
+					.get()
+					.nodes
+					.iter()
+					.any(|other| other.id == node.id);
+				if dropped {
+					continue;
+				}
+				// Its process still runs. A node that was connected and that
+				// the Engine no longer lists has left the pool for good: it
+				// said that it is stopping, as on its idle exit, after which
+				// its process stays a moment to refuse late starts. It
+				// drains, and the next round boots another without waiting
+				// for it. A node that only lost its connection stays listed,
+				// and is waited for.
+				let left = !listed
+					.iter()
+					.any(|listed| listed.key == node.id && !listed.stopping);
+				if node.state == NodeState::Ready && left {
+					self.change_state(|state| {
+						if let Some(node) = state.nodes.iter_mut().find(|other| other.id == node.id)
+						{
+							node.drain(now);
+						}
+					});
+					continue;
+				}
+			}
+			let given_up = self.change_state(|state| state.checked(&connected, now));
+			join_all(given_up.iter().map(|id| self.destroy_vm(id))).await;
+			if connected.contains(&node.id) {
+				tracing::debug!(
+					step = "node.ready",
+					app_id = self.app_id,
+					node_id = node.id,
+					elapsed_ms = now - spawned,
+					"cold path"
+				);
+				return Ok(());
+			}
+			if given_up.contains(&node.id) {
+				return Err(unavailable(format!(
+					"the node did not connect within {GIVE_UP_MS} ms"
+				)));
+			}
+			if now >= deadline {
+				return Err(unavailable(format!(
+					"the node did not connect within {SCALE_UP_WAIT_MS} ms"
+				)));
+			}
+			(self.deps.pause)(CONNECT_POLL_MS).await;
+		}
+	}
+
+	/// The keys of the nodes the Engine lists as connected and not stopping,
+	/// which are the nodes it gives actors to.
+	async fn connected_nodes(&self) -> Result<Vec<String>> {
+		let nodes = self.deps.engine.list_pool_nodes(&self.namespace()).await?;
+		Ok(connected_keys(&nodes))
 	}
 
 	/// Does the node work that is due. Returns when the next step is due, if
 	/// the app has a node that needs one.
 	pub(crate) async fn step(&self) -> Option<i64> {
 		let _step = self.stepping.lock().await;
-		let state = self.store.get();
-		if state.deleting {
+		if self.store.get().deleting {
 			return None;
 		}
 		let started = self.now();
 		tracing::debug!(step = "app.step_start", app_id = self.app_id, "cold path");
-		if state.asked.is_some() {
-			// What is recorded as running may be gone, and then counting it
-			// would boot too few. Look at every VM first.
-			let now = self.now();
-			let leased = self.change_state(|state| {
-				state.renewed_ms = now;
-				state
-					.nodes
-					.iter()
-					.filter(|node| node.spawned_ms.is_some())
-					.cloned()
-					.collect::<Vec<_>>()
-			});
-			self.renew(&leased).await;
-			let now = self.now();
-			self.change_state(|state| {
-				if let Some(asked) = state.asked.take() {
-					state.want(&asked, now);
-				}
-			});
-		}
 		for _ in 0..MAX_ROUNDS {
 			let now = self.now();
 			let work = self.change_state(|state| state.plan(now));
@@ -546,13 +647,8 @@ impl App<'_> {
 		}))
 		.await;
 		if work.check_ready {
-			match self.deps.engine.list_pool_nodes(&self.namespace()).await {
-				Ok(nodes) => {
-					let connected: Vec<String> = nodes
-						.into_iter()
-						.filter(|node| node.connected && !node.stopping)
-						.map(|node| node.key)
-						.collect();
+			match self.connected_nodes().await {
+				Ok(connected) => {
 					let now = self.now();
 					let given_up = self.change_state(|state| state.checked(&connected, now));
 					if tracing::enabled!(tracing::Level::DEBUG) {
@@ -583,33 +679,84 @@ impl App<'_> {
 		self.renew(&work.renew).await;
 	}
 
-	/// Renews each node's lease. A node whose VM does not answer, or runs no
-	/// process, is removed.
+	/// Renews each node's lease. A node whose VM is gone, or runs no process,
+	/// is removed. One whose VM did not answer is kept: a lease lasts three
+	/// renewals, so the next one asks again.
 	async fn renew(&self, nodes: &[Node]) {
 		join_all(nodes.iter().map(|node| async move {
-			let lease = self
-				.deps
-				.vms
-				.call(
-					&vm_key(self.app_id, &node.id),
-					None,
-					"v1.vm.lease",
-					json!({ "ttlMs": LEASE_MS }),
-				)
-				.await;
-			let alive = match &lease {
-				Ok(lease) => lease["processes"].as_u64().unwrap_or(0) > 0,
+			let process = match self.process(node).await {
+				Ok(process) => process,
 				Err(error) => {
-					tracing::debug!(?error, node_id = node.id, "node's VM did not answer");
-					false
+					tracing::warn!(
+						?error,
+						app_id = self.app_id,
+						node_id = node.id,
+						"the node's lease was not renewed"
+					);
+					return;
 				}
 			};
 			let now = self.now();
-			if self.change_state(|state| state.renewed(&node.id, alive, now)) {
+			if self.change_state(|state| state.renewed(&node.id, process, now)) {
+				tracing::info!(
+					app_id = self.app_id,
+					node_id = node.id,
+					?process,
+					"the node's process is gone; dropping its VM"
+				);
 				self.destroy_vm(&node.id).await;
 			}
 		}))
 		.await;
+	}
+
+	/// Renews the lease of a node's VM and returns what the VM says about
+	/// the app's process. An error is a VM that did not answer.
+	async fn process(&self, node: &Node) -> Result<Process> {
+		let key = vm_key(self.app_id, &node.id);
+		let lease = match self
+			.deps
+			.vms
+			.call(&key, None, "v1.vm.lease", json!({ "ttlMs": LEASE_MS }))
+			.await
+		{
+			Ok(lease) => lease,
+			Err(error) if vms::is_gone(&error) => return Ok(Process::Gone),
+			Err(error) => return Err(error),
+		};
+		if lease["processes"].as_u64().unwrap_or(0) > 0 {
+			return Ok(Process::Running);
+		}
+		// The app does not run. How it ended tells a node that left by
+		// itself, and a VM that started again, from a boot that failed.
+		let listed = match self
+			.deps
+			.vms
+			.call(&key, None, "v1.process.list", json!({}))
+			.await
+		{
+			Ok(listed) => listed,
+			Err(error) => {
+				tracing::debug!(
+					?error,
+					node_id = node.id,
+					"node's processes were not listed"
+				);
+				return Ok(Process::Gone);
+			}
+		};
+		let app = listed
+			.as_array()
+			.into_iter()
+			.flatten()
+			.find(|process| Some(&process["process"]) == node.pid.as_ref());
+		Ok(match app.map(|process| &process["exit"]) {
+			Some(exit) if exit["exitCode"] == 0 && exit["signal"].is_null() => {
+				Process::ExitedCleanly
+			}
+			Some(_) => Process::Gone,
+			None => Process::Lost,
+		})
 	}
 
 	/// Starts the node's VM and its app. Returns the app's process.
@@ -650,6 +797,12 @@ impl App<'_> {
 			("RIVET_TOKEN", &token),
 			("RIVET_POOL", POOL),
 			("RIVET_ENVOY_KEY", &node.id),
+			// The node leaves the pool and its process exits once it has run
+			// no actor for this long. The next scale-up boots another.
+			(
+				"RIVET_EXPERIMENTAL_ENVOY_IDLE_EXIT_MS",
+				&self.deps.node_idle_exit_ms.to_string(),
+			),
 			("RIVET_NODE_VERSION", &node.generation.to_string()),
 			("RIVETKIT_RUNTIME", "wasm"),
 			("PORT", &APP_PORT.to_string()),

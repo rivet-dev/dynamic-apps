@@ -16,11 +16,11 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 
 use crate::engine::{
-	is_engine_error, DesiredNodesConfig, Engine, Grant, GrantTarget, PoolConfig, TokenRequest,
+	is_engine_error, Engine, Grant, GrantTarget, PoolConfig, ScaleUpConfig, TokenRequest,
 };
 use crate::error::user_error;
 use crate::names::{namespace, validate_app_id, LOGS_ACTOR, RELEASE_ACTOR};
-use crate::nodes::{vm_key, Asked, Backoff, Node, NodeState, SetDesiredNodes};
+use crate::nodes::{vm_key, Backoff, Node, NodeState, ScaleUp, SCALE_UP_TIMEOUT_MS};
 use crate::release::{
 	compute_release_id, source_bytes, validate_source, FileContent, Release, SourceFiles,
 };
@@ -29,15 +29,11 @@ use crate::vms::{self, ClientVms, Vms};
 
 /// The releases an app keeps. One more drops the oldest that is not active.
 pub const MAX_RELEASES: usize = 20;
-/// How long an actor waits for a node before its requests fail.
-const NODE_WAIT_MS: u32 = 30_000;
 const DEFAULT_TOKEN_SECONDS: u64 = 900;
 const MAX_TOKEN_SECONDS: u64 = 86_400;
 const MAX_ENV_BYTES: usize = 32 * 1024;
 const MIN_MEMORY_MB: u32 = 64;
 const MAX_MEMORY_MB: u32 = 2048;
-const MAX_NODES: u32 = 100;
-const MAX_ACTORS_PER_NODE: u32 = 10_000;
 /// How often and how long `delete` waits for the app's nodes to leave.
 const DELETE_ATTEMPTS: u32 = 10;
 const DELETE_RETRY: Duration = Duration::from_secs(2);
@@ -60,19 +56,10 @@ pub struct VmConfig {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub struct Scaling {
-	pub min_nodes: u32,
-	pub max_nodes: u32,
-	pub max_actors_per_node: u32,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
 pub struct AppConfig {
 	/// Plain values every process of the app gets. Not for secrets.
 	pub env: BTreeMap<String, String>,
 	pub vm: VmConfig,
-	pub scaling: Scaling,
 }
 
 impl Default for AppConfig {
@@ -82,11 +69,6 @@ impl Default for AppConfig {
 			vm: VmConfig {
 				memory_mb: 128,
 				network: Network::Deny,
-			},
-			scaling: Scaling {
-				min_nodes: 0,
-				max_nodes: 8,
-				max_actors_per_node: 32,
 			},
 		}
 	}
@@ -101,8 +83,6 @@ pub struct ConfigInput {
 	pub env: Option<BTreeMap<String, String>>,
 	#[serde(default)]
 	pub vm: Option<VmInput>,
-	#[serde(default)]
-	pub scaling: Option<ScalingInput>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -112,17 +92,6 @@ pub struct VmInput {
 	pub memory_mb: Option<u32>,
 	#[serde(default)]
 	pub network: Option<Network>,
-}
-
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct ScalingInput {
-	#[serde(default)]
-	pub min_nodes: Option<u32>,
-	#[serde(default)]
-	pub max_nodes: Option<u32>,
-	#[serde(default)]
-	pub max_actors_per_node: Option<u32>,
 }
 
 impl AppConfig {
@@ -135,12 +104,6 @@ impl AppConfig {
 		let vm = input.vm.unwrap_or_default();
 		config.vm.memory_mb = vm.memory_mb.unwrap_or(config.vm.memory_mb);
 		config.vm.network = vm.network.unwrap_or(config.vm.network);
-		let scaling = input.scaling.unwrap_or_default();
-		config.scaling.min_nodes = scaling.min_nodes.unwrap_or(config.scaling.min_nodes);
-		config.scaling.max_nodes = scaling.max_nodes.unwrap_or(config.scaling.max_nodes);
-		config.scaling.max_actors_per_node = scaling
-			.max_actors_per_node
-			.unwrap_or(config.scaling.max_actors_per_node);
 		config.validate()?;
 		Ok(config)
 	}
@@ -176,23 +139,13 @@ impl AppConfig {
 				format!("env is {env_bytes} bytes; the most is {MAX_ENV_BYTES}"),
 			));
 		}
-		let Scaling {
-			min_nodes,
-			max_nodes,
-			max_actors_per_node,
-		} = self.scaling;
-		let problem = if !(MIN_MEMORY_MB..=MAX_MEMORY_MB).contains(&self.vm.memory_mb) {
-			format!("vm.memoryMb must be {MIN_MEMORY_MB} to {MAX_MEMORY_MB}")
-		} else if !(1..=MAX_NODES).contains(&max_nodes) {
-			format!("scaling.maxNodes must be 1 to {MAX_NODES}")
-		} else if min_nodes > max_nodes {
-			"scaling.minNodes must not be more than scaling.maxNodes".to_owned()
-		} else if !(1..=MAX_ACTORS_PER_NODE).contains(&max_actors_per_node) {
-			format!("scaling.maxActorsPerNode must be 1 to {MAX_ACTORS_PER_NODE}")
-		} else {
-			return Ok(());
-		};
-		Err(user_error("invalid_config", problem))
+		if !(MIN_MEMORY_MB..=MAX_MEMORY_MB).contains(&self.vm.memory_mb) {
+			return Err(user_error(
+				"invalid_config",
+				format!("vm.memoryMb must be {MIN_MEMORY_MB} to {MAX_MEMORY_MB}"),
+			));
+		}
+		Ok(())
 	}
 }
 
@@ -217,13 +170,12 @@ pub struct AppState {
 	/// Rises when the app's nodes must be replaced: on `activate`, and when
 	/// what a node is started with changes.
 	pub generation: u64,
-	/// The secret in the pool's desired nodes URL.
-	pub desired_nodes_key: String,
+	/// The secret in the pool's scale-up URL.
+	pub scale_up_key: String,
+	/// The app's node, and for a moment the node that replaces it.
 	pub nodes: Vec<Node>,
 	/// The boot delay of each release whose nodes failed.
 	pub backoff: BTreeMap<String, Backoff>,
-	/// What the Engine last asked for, until a step acts on it.
-	pub asked: Option<Asked>,
 	/// When the nodes' leases were last renewed.
 	pub renewed_ms: i64,
 	/// When the next step is scheduled.
@@ -333,14 +285,12 @@ pub struct NodeView {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct StatusView {
-	/// `empty` has no release, `idle` no node, `starting` no ready node yet,
-	/// `running` at least one.
+	/// `empty` has no release, `idle` no node, `starting` a node that is not
+	/// ready yet, `running` a ready node.
 	pub state: String,
 	pub active_release: Option<String>,
 	pub generation: u64,
 	pub nodes: Vec<NodeView>,
-	/// The actors on the app's nodes, as the Engine counts them.
-	pub actors: u32,
 }
 
 /// What it takes to run the app's active release in a VM.
@@ -490,8 +440,14 @@ pub(crate) struct Deps {
 	pub(crate) engine_endpoint: String,
 	/// Where a VM downloads a built release.
 	pub(crate) release_url: ReleaseUrl,
+	/// How long a node runs no actor before its process exits.
+	pub(crate) node_idle_exit_ms: u64,
 	pub(crate) now_ms: Arc<dyn Fn() -> i64 + Send + Sync>,
+	pub(crate) pause: Pause,
 }
+
+/// Waits this many milliseconds.
+pub(crate) type Pause = Arc<dyn Fn(i64) -> Pin<Box<dyn Future<Output = ()> + Send>> + Send + Sync>;
 
 /// One app, as its actor's actions see it.
 pub(crate) struct App<'a> {
@@ -503,6 +459,10 @@ pub(crate) struct App<'a> {
 	pub(crate) change: &'a tokio::sync::Mutex<()>,
 	/// Held by a step of node work, so two never run at once.
 	pub(crate) stepping: &'a tokio::sync::Mutex<()>,
+	/// Held by the scale-up request that looks after the node, so requests
+	/// that arrive together share one boot. Holds when the Engine was last
+	/// seen to list the node.
+	pub(crate) scaling: &'a tokio::sync::Mutex<i64>,
 }
 
 /// What `deploy` takes: the app's files, or a built release of another app.
@@ -603,20 +563,16 @@ impl App<'_> {
 	}
 
 	fn pool_config(&self, state: &AppState) -> PoolConfig {
-		let slots = state.config.scaling.max_actors_per_node;
 		PoolConfig {
-			slots_per_node: slots,
-			// A node is asked for before the last one is full.
-			headroom_slots: slots.div_ceil(4),
 			drain_on_version_upgrade: true,
-			desired_nodes: DesiredNodesConfig {
+			scale_up: ScaleUpConfig {
 				url: format!(
-					"{}/dynamic-apps/v1/apps/{}/desired-nodes?key={}",
+					"{}/dynamic-apps/v1/apps/{}/scale-up?key={}",
 					self.deps.services_url.trim_end_matches('/'),
 					self.app_id,
-					state.desired_nodes_key
+					state.scale_up_key
 				),
-				timeout_ms: NODE_WAIT_MS,
+				timeout_ms: SCALE_UP_TIMEOUT_MS,
 			},
 		}
 	}
@@ -633,13 +589,13 @@ impl App<'_> {
 		}
 		state.config = AppConfig::default().merged(input)?;
 		// Kept across a failed attempt, so the pool's URL never changes.
-		if state.desired_nodes_key.is_empty() {
-			state.desired_nodes_key = random_key()?;
+		if state.scale_up_key.is_empty() {
+			state.scale_up_key = random_key()?;
 		}
-		let (config, key) = (state.config.clone(), state.desired_nodes_key.clone());
+		let (config, key) = (state.config.clone(), state.scale_up_key.clone());
 		self.change_state(|state| {
 			state.config = config;
-			state.desired_nodes_key = key;
+			state.scale_up_key = key;
 		});
 
 		let namespace = self.namespace();
@@ -667,20 +623,8 @@ impl App<'_> {
 		let _change = self.change.lock().await;
 		let state = self.created()?;
 		let config = state.config.merged(input)?;
-		if config.scaling != state.config.scaling {
-			let next = AppState {
-				config: config.clone(),
-				..state.clone()
-			};
-			self.deps
-				.engine
-				.put_pool(&self.namespace(), &self.pool_config(&next))
-				.await?;
-		}
-		// A connected node keeps the slots, memory and env it started with.
-		let swap = config.scaling.max_actors_per_node != state.config.scaling.max_actors_per_node
-			|| config.vm != state.config.vm
-			|| config.env != state.config.env;
+		// A connected node keeps the memory and env it started with.
+		let swap = config.vm != state.config.vm || config.env != state.config.env;
 		let state = self.change_state(|state| {
 			state.config = config;
 			if swap {
@@ -701,7 +645,7 @@ impl App<'_> {
 	pub(crate) async fn delete(&self) -> Result<()> {
 		let _change = self.change.lock().await;
 		self.existing()?;
-		// The actors of a node that goes are awake, so the Engine asks for the
+		// The actors of a node that goes are awake, so the Engine asks for a
 		// node again at once. From here on that boots nothing.
 		self.change_state(|state| state.deleting = true);
 		// A step that is booting a node ends first, so that its VM is in the
@@ -946,7 +890,6 @@ impl App<'_> {
 			(Some(_), false, false) => "starting",
 			(Some(_), false, true) => "running",
 		};
-		let pool = self.deps.engine.get_pool(&self.namespace()).await?;
 		Ok(StatusView {
 			state: app_state.to_owned(),
 			active_release: state.active_release.clone(),
@@ -961,7 +904,6 @@ impl App<'_> {
 					age_ms: now - node.born_ms,
 				})
 				.collect(),
-			actors: pool.stats.map_or(0, |stats| stats.actors),
 		})
 	}
 
@@ -1005,6 +947,7 @@ type BoxFuture<T> = Pin<Box<dyn Future<Output = Result<T>> + Send>>;
 pub struct AppActor {
 	change: tokio::sync::Mutex<()>,
 	stepping: tokio::sync::Mutex<()>,
+	scaling: tokio::sync::Mutex<i64>,
 }
 
 struct CtxStore(Ctx<AppActor>);
@@ -1043,7 +986,11 @@ impl Parts {
 				services_url: shared.config.services_url.clone(),
 				engine_endpoint: shared.config.engine_endpoint.clone(),
 				release_url: shared.store.url_fn(),
+				node_idle_exit_ms: shared.config.node_idle_exit_ms,
 				now_ms: Arc::new(now_ms),
+				pause: Arc::new(|ms| {
+					Box::pin(tokio::time::sleep(Duration::from_millis(ms.max(0) as u64)))
+				}),
 			},
 			store: CtxStore(ctx.clone()),
 		})
@@ -1056,6 +1003,7 @@ impl Parts {
 			store: &self.store,
 			change: &actor.change,
 			stepping: &actor.stepping,
+			scaling: &actor.scaling,
 		}
 	}
 }
@@ -1170,9 +1118,9 @@ impl Action for ReleaseBuilt {
 	const NAME: &'static str = "releaseBuilt";
 }
 
-impl Action for SetDesiredNodes {
+impl Action for ScaleUp {
 	type Output = ();
-	const NAME: &'static str = "setDesiredNodes";
+	const NAME: &'static str = "scaleUp";
 }
 
 /// The scheduled step of node work.
@@ -1201,7 +1149,7 @@ impl Actor for AppActor {
 		Status,
 		Resolve,
 		ReleaseBuilt,
-		SetDesiredNodes,
+		ScaleUp,
 		Tick,
 	);
 	type Events = ();
@@ -1218,6 +1166,7 @@ impl Actor for AppActor {
 		Ok(Self {
 			change: tokio::sync::Mutex::new(()),
 			stepping: tokio::sync::Mutex::new(()),
+			scaling: tokio::sync::Mutex::new(0),
 		})
 	}
 }
@@ -1263,11 +1212,8 @@ impl Handles<Create> for AppActor {
 	type Future = BoxFuture<AppView>;
 
 	fn handle(self: Arc<Self>, ctx: Ctx<Self>, action: Create) -> Self::Future {
-		Box::pin(async move {
-			let app = Parts::new(&ctx)?.app(&self).create(action.0).await?;
-			self.step_soon(&ctx);
-			Ok(app)
-		})
+		// A new app has no node, so there is no node work to step.
+		Box::pin(async move { Parts::new(&ctx)?.app(&self).create(action.0).await })
 	}
 }
 
@@ -1389,16 +1335,17 @@ impl Handles<ReleaseBuilt> for AppActor {
 	}
 }
 
-impl Handles<SetDesiredNodes> for AppActor {
+impl Handles<ScaleUp> for AppActor {
 	type Future = BoxFuture<()>;
 
-	fn handle(self: Arc<Self>, ctx: Ctx<Self>, action: SetDesiredNodes) -> Self::Future {
+	fn handle(self: Arc<Self>, ctx: Ctx<Self>, action: ScaleUp) -> Self::Future {
 		Box::pin(async move {
-			Parts::new(&ctx)?.app(&self).set_desired_nodes(action)?;
-			// The Engine gets its answer once the request is recorded, not
-			// when the nodes it asks for are up.
+			// The Engine gets its answer once the node has connected, so the
+			// actor that waits finds it.
+			let scaled = Parts::new(&ctx)?.app(&self).scale_up(action).await;
+			// The node's lease is renewed from here on, whatever the answer.
 			self.step_soon(&ctx);
-			Ok(())
+			scaled
 		})
 	}
 }

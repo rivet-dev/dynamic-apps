@@ -68,7 +68,7 @@ Things to know about actor tokens:
   looking an actor up by key is refused.
 - **They expire.** `ttlSeconds` defaults to 900 (15 minutes) and can be at
   most 86,400 (24 hours). Mint a new one before it runs out.
-- **Minting creates the actor** if it does not exist yet, which can start a
-  node for the app.
+- **Minting creates the actor** if it does not exist yet, which can start
+  the app's node.
 - **Check the user first.** Anyone who holds the token can call every action
   of that actor until it expires.

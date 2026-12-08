@@ -10,7 +10,6 @@ import {
 import { dirname, join } from "node:path";
 import { afterAll, beforeAll, expect, test, vi } from "vitest";
 import {
-	appStatus,
 	cleanUp,
 	fetchApp,
 	type Loose,
@@ -229,19 +228,14 @@ test("actors and tokens", async () => {
 test("scaling", async () => {
 	const { id, app } = await quickstartApp();
 	const logged = await run("scaling", { 'my-app"': `${id}"` });
-	expect(logged[0]).toBe("4");
-	expect(logged[1]).toMatch(/^(idle|starting|running) 0$/);
-	expect(plain(await app.get()).config).toMatchObject({
-		scaling: { minNodes: 1, maxNodes: 4, maxActorsPerNode: 64 },
+	expect(logged[0]).toBe("256");
+	// An app nobody calls has no node. One that the page's earlier calls
+	// started may still be up.
+	expect(logged[1]).toMatch(/^(idle 0|starting 1|running 1)$/);
+	expect(plain(await app.get()).config).toEqual({
+		env: {},
 		vm: { memoryMb: 256, network: "deny" },
 	});
-	// `minNodes: 1` keeps a node up with no actor to run.
-	const status = await waitFor("the node minNodes keeps", 90_000, async () => {
-		const status = await appStatus(app);
-		return status.nodes[0]?.state === "ready" && status;
-	});
-	expect(status).toMatchObject({ state: "running", actors: 0 });
-	expect(status.nodes).toHaveLength(1);
 });
 
 test("logs", async () => {
@@ -271,5 +265,5 @@ test("limitations", () => {
 		text.indexOf("## Accepted limitations"),
 		text.indexOf("## Other limits"),
 	);
-	expect(accepted.match(/^\d+\. \*\*/gm)).toHaveLength(12);
+	expect(accepted.match(/^\d+\. \*\*/gm)).toHaveLength(11);
 });

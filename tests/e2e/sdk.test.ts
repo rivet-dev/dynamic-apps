@@ -24,7 +24,7 @@ test("create, deploy, fetch, call an actor, read logs, delete", async () => {
 			id,
 			activeRelease: null,
 			generation: 0,
-			config: { env: { LOG_LEVEL: "warn" }, scaling: { minNodes: 0 } },
+			config: { env: { LOG_LEVEL: "warn" }, vm: { memoryMb: 128 } },
 		});
 		expect(await apps.list()).toContain(id);
 		expect((await apps.status(id)).state).toBe("empty");
@@ -35,8 +35,8 @@ test("create, deploy, fetch, call an actor, read logs, delete", async () => {
 		expect(release.sizeBytes).toBeGreaterThan(0);
 		expect((await apps.get(id)).activeRelease).toBe(release.id);
 		expect(await apps.releases(id)).toEqual([release]);
-		const updated = await apps.update(id, { scaling: { maxNodes: 2 } });
-		expect(updated.config.scaling.maxNodes).toBe(2);
+		const updated = await apps.update(id, { vm: { memoryMb: 192 } });
+		expect(updated.config.vm.memoryMb).toBe(192);
 		expect(updated.config.env).toEqual({ LOG_LEVEL: "warn" });
 
 		const response = await apps.fetch(

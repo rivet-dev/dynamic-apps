@@ -95,8 +95,8 @@ await apps.activate("my-app", first.id);
 A release's `status` is `building`, `built`, `active` or `failed`.
 
 When the active release changes, HTTP requests reach the new release within
-about ten seconds. The app's nodes are replaced: new nodes start first, then
-the old ones stop and their actors move over with their state. An actor's
+about ten seconds. The app's node is replaced: a new node starts first, then
+the old one stops and its actors move over with their state. An actor's
 `onSleep` hook runs before it moves.
 
 An app keeps its newest 20 releases. Older ones are removed, never the active
@@ -126,8 +126,8 @@ await apps.update("my-app-production", {
 });
 ```
 
-`update` replaces the whole `env` object when you pass one, and restarts the
-app's nodes with the new values. Values are plain text that anyone with your
+`update` replaces the whole `env` object when you pass one, and replaces the
+app's node with one that has the new values. Values are plain text that anyone with your
 token can read back, so do not put secrets in them. Names that start with
 `RIVET`, and `PORT` and `NODE_ENV`, are reserved.
 

@@ -49,10 +49,10 @@ afterEach(() => {
 
 test("each method calls the action it names", async () => {
 	const { apps, calls } = stub();
-	const scaling = { minNodes: 1 };
+	const vm = { memoryMb: 256 };
 
 	await apps.create("acme", { env: { LOG_LEVEL: "info" } });
-	await apps.update("acme", { scaling });
+	await apps.update("acme", { vm });
 	await apps.get("acme");
 	await apps.releases("acme");
 	await apps.activate("acme", "0123456789abcdef");
@@ -67,7 +67,7 @@ test("each method calls the action it names", async () => {
 			action: "create",
 			input: { env: { LOG_LEVEL: "info" } },
 		},
-		{ actor: app, action: "update", input: { scaling } },
+		{ actor: app, action: "update", input: { vm } },
 		{ actor: app, action: "get", input: undefined },
 		{ actor: app, action: "releases", input: undefined },
 		{ actor: app, action: "activate", input: { id: "0123456789abcdef" } },

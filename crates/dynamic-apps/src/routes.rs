@@ -1,5 +1,5 @@
 //! The HTTP routes of Dynamic Apps: requests to an app, and the Engine's
-//! word on how many nodes an app's pool needs.
+//! request for a node when an actor of an app finds none.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -20,8 +20,9 @@ use sha2::{Digest, Sha256};
 
 use crate::app::Resolved;
 use crate::engine::{Engine, Grant, GrantTarget, TokenRequest};
+use crate::error::remote_code;
 use crate::names::{namespace, validate_app_id, APP_ACTOR, LOGS_ACTOR};
-use crate::nodes::{exempt_endpoint, network_permission, SetDesiredNodes, APP_PORT};
+use crate::nodes::{exempt_endpoint, network_permission, ScaleUp, APP_PORT};
 use crate::release::PACKAGE_NAME;
 use crate::temp_store::ReleaseUrl;
 use crate::{StatelessHttp, StatelessRequest};
@@ -42,6 +43,8 @@ pub(crate) enum AppsError {
 	NotFound,
 	/// The caller's token or key was not accepted.
 	Refused,
+	/// The app has no node and could not get one in time.
+	NoNode(String),
 	Failed(anyhow::Error),
 }
 
@@ -51,11 +54,9 @@ pub(crate) trait Apps: Send + Sync + 'static {
 	/// Asks the app, as the caller that holds `token`, what runs its
 	/// active release.
 	async fn resolve(&self, app_id: &str, token: &str) -> Result<Resolved, AppsError>;
-	async fn set_desired_nodes(
-		&self,
-		app_id: &str,
-		input: SetDesiredNodes,
-	) -> Result<(), AppsError>;
+	/// Asks the app for its node. Answers once the node has connected to
+	/// the Engine.
+	async fn scale_up(&self, app_id: &str, input: ScaleUp) -> Result<(), AppsError>;
 }
 
 pub(crate) struct ClientApps {
@@ -66,24 +67,15 @@ pub(crate) struct ClientApps {
 	pub(crate) services_pool: String,
 }
 
-/// The group and code of the error a client call was answered with. The Rust
-/// client reports a failed call only as text.
-fn remote_code(error: &anyhow::Error) -> Option<(String, String)> {
-	let text = format!("{error:#}");
-	let (_, rest) = text.split_once("action failed (")?;
-	let (pair, _) = rest.split_once("):")?;
-	let (group, code) = pair.split_once('/')?;
-	Some((group.to_owned(), code.to_owned()))
-}
-
 fn apps_error(error: anyhow::Error) -> AppsError {
 	let text = format!("{error:#}");
 	match remote_code(&error) {
-		Some((group, code)) => match (group.as_str(), code.as_str()) {
+		Some((group, code, message)) => match (group.as_str(), code.as_str()) {
 			// An app that is being deleted is gone for a request to it.
 			("user", "app_not_found" | "app_deleting" | "no_active_release")
 			| ("actor", "not_found") => AppsError::NotFound,
-			("user", "forbidden" | "invalid_pool") | ("auth", _) => AppsError::Refused,
+			("user", "forbidden") | ("auth", _) => AppsError::Refused,
+			("user", "node_unavailable") => AppsError::NoNode(message),
 			(_, "forbidden" | "unauthorized") => AppsError::Refused,
 			_ => AppsError::Failed(error),
 		},
@@ -119,15 +111,11 @@ impl Apps for ClientApps {
 			.map_err(AppsError::Failed)
 	}
 
-	async fn set_desired_nodes(
-		&self,
-		app_id: &str,
-		input: SetDesiredNodes,
-	) -> Result<(), AppsError> {
+	async fn scale_up(&self, app_id: &str, input: ScaleUp) -> Result<(), AppsError> {
 		async {
 			self.client
 				.get(APP_ACTOR, vec![app_id.to_owned()], GetOptions::default())?
-				.action("setDesiredNodes", vec![serde_json::to_value(input)?])
+				.action("scaleUp", vec![serde_json::to_value(input)?])
 				.await
 		}
 		.await
@@ -255,7 +243,7 @@ pub(crate) fn router(routes: Arc<Routes>) -> Router {
 		.route("/apps/{app_id}/fetch", any(fetch))
 		.route("/apps/{app_id}/fetch/", any(fetch))
 		.route("/apps/{app_id}/fetch/{*path}", any(fetch))
-		.route("/apps/{app_id}/desired-nodes", post(desired_nodes))
+		.route("/apps/{app_id}/scale-up", post(scale_up))
 		.with_state(routes)
 }
 
@@ -320,6 +308,14 @@ async fn fetch(
 				"no_active_release",
 				"the app does not exist or has no active release",
 			)
+		}
+		Err(AppsError::NoNode(reason)) => {
+			tracing::warn!(reason, app_id, "the app was not resolved");
+			return refuse(
+				StatusCode::BAD_GATEWAY,
+				"resolve_failed",
+				"the app could not be reached",
+			);
 		}
 		Err(AppsError::Failed(error)) => {
 			tracing::warn!(?error, app_id, "the app was not resolved");
@@ -430,53 +426,41 @@ async fn fetch(
 }
 
 #[derive(Deserialize)]
-struct DesiredNodesQuery {
+struct ScaleUpQuery {
 	#[serde(default)]
 	key: String,
 }
 
-/// What the Engine posts to a pool's desired nodes URL.
-#[derive(Deserialize)]
-struct DesiredNodesBody {
-	namespace: String,
-	pool: String,
-	desired_nodes: u32,
-	#[serde(default)]
-	drain: Vec<String>,
-}
-
-/// The Engine says how many nodes an app's pool needs. The answer means the
-/// request was taken, not that the nodes are up.
-async fn desired_nodes(
+/// The Engine found no node for an actor of the app. The answer comes once
+/// the app's node has connected to the Engine, because the Engine looks for
+/// a node again as soon as it has the answer, and the actor's callers are
+/// told the pool has no node when it finds none then. The request's body
+/// names the actor, which changes nothing: the app has one node.
+async fn scale_up(
 	State(routes): State<Arc<Routes>>,
 	Path(app_id): Path<String>,
-	Query(query): Query<DesiredNodesQuery>,
-	Json(body): Json<DesiredNodesBody>,
+	Query(query): Query<ScaleUpQuery>,
 ) -> Response {
 	if validate_app_id(&app_id).is_err() {
 		return refuse(StatusCode::NOT_FOUND, "app_not_found", "no such app");
 	}
+	// The app's actor checks the key. A request with none never reaches it.
+	if query.key.is_empty() {
+		return refuse(StatusCode::FORBIDDEN, "forbidden", "the key is wrong");
+	}
 	let started = std::time::Instant::now();
-	tracing::debug!(
-		step = "desired_nodes.route_in",
-		app_id,
-		desired_nodes = body.desired_nodes,
-		drain = body.drain.len(),
-		"cold path"
-	);
-	let input = SetDesiredNodes {
-		key: query.key,
-		namespace: body.namespace,
-		pool: body.pool,
-		desired_nodes: body.desired_nodes,
-		drain: body.drain,
-	};
-	let response = match routes.apps.set_desired_nodes(&app_id, input).await {
+	tracing::debug!(step = "scale_up.route_in", app_id, "cold path");
+	let input = ScaleUp { key: query.key };
+	let response = match routes.apps.scale_up(&app_id, input).await {
 		Ok(()) => StatusCode::OK.into_response(),
 		Err(AppsError::Refused) => refuse(StatusCode::FORBIDDEN, "forbidden", "the key is wrong"),
 		Err(AppsError::NotFound) => refuse(StatusCode::NOT_FOUND, "app_not_found", "no such app"),
+		Err(AppsError::NoNode(reason)) => {
+			tracing::warn!(reason, app_id, "the app's node did not come up");
+			refuse(StatusCode::SERVICE_UNAVAILABLE, "node_unavailable", &reason)
+		}
 		Err(AppsError::Failed(error)) => {
-			tracing::warn!(?error, app_id, "the desired nodes request was not taken");
+			tracing::warn!(?error, app_id, "the scale-up request was not taken");
 			refuse(
 				StatusCode::BAD_GATEWAY,
 				"app_unavailable",
@@ -485,7 +469,7 @@ async fn desired_nodes(
 		}
 	};
 	tracing::debug!(
-		step = "desired_nodes.route_out",
+		step = "scale_up.route_out",
 		app_id,
 		status = response.status().as_u16(),
 		elapsed_ms = started.elapsed().as_millis() as u64,

@@ -101,7 +101,6 @@ test("a handler that calls an actor gets an answer", async () => {
 		expect(missing.status).toBe(500);
 		const status = await appStatus(app);
 		expect(status.nodes).toHaveLength(1);
-		expect(status.actors).toBe(1);
 	} finally {
 		await cleanUp(() => app.delete());
 	}

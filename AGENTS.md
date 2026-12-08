@@ -26,12 +26,16 @@ only with Nathan's sign-off.
    path. Services resolves the app's active release. The stateless VM API is
    generic agentOS (it takes the full VM config on every call), not specific to
    Dynamic Apps.
-6. **Scale to zero by default.**
-7. **Scaling up is preemptive and blocking.** The pool sets a maximum actor
-   count per node (all nodes in a pool are the same size). When no node has room, the Engine calls `scale_up` and the actor
-   request waits for the new node. Never poll actor counts. One Engine request,
-   set desired nodes, covers both directions; nodes to drain are a
-   recommendation (fewest actors first) that Services may ignore.
+6. **Scale to zero by default.** A node's process exits by itself once it has
+   run no actor for a minute, through RivetKit's experimental idle exit
+   (`RIVET_EXPERIMENTAL_ENVOY_IDLE_EXIT_MS`), and Services drops its VM.
+7. **Scaling up is blocking, from zero, onto one node per app** (Nathan,
+   Dec 7, 2026). An actor that finds no node makes the Engine call the pool's
+   `scale_up` endpoint, as on `max/v3`, and the actor's request waits.
+   Services boots the app's one node VM and answers once it has connected.
+   Never poll actor counts. The multi-node design (an actor maximum per node,
+   a desired node count, a drain list) is shelved on the bookmark
+   `dynamic-apps-multinode`.
 8. **Releases are immutable,** built in Services inside an agentOS VM.
    Promotion reuses the built package.
 9. **Releases are kept in an S3 bucket, temporarily,** until the Files API
@@ -47,8 +51,9 @@ only with Nathan's sign-off.
 12. **Logs** go to a TEMP `dynamicApps.logs` actor in batches, a single point
     of failure; agentOS rate-limits each VM's logs on the sender side.
 13. **No host functions.** Dynamic Apps doesn't expose them.
-14. **Process:** Engine and RivetKit changes go on the experimental stack, one
-    forklift revision each, never merged. Services and agentOS work starts from
+14. **Process:** the Engine is `max/v3` unchanged. RivetKit changes go on a
+    local stack above it (bookmark `tmp/dynamic-apps-single-node`), one
+    revision each, never merged. Services and agentOS work starts from
     `main`. The rewrite deletes the old Dynamic Apps code first.
 
 # Limitations we accept
@@ -57,7 +62,8 @@ Document these for users when the rewrite ships.
 
 1. **No secrets.** App environment values are plain and can be read back.
 2. **No host functions.** App code can't call back into the caller's server.
-3. **Placement ignores memory.** Recommend 128 MB VMs until it doesn't.
+3. **One node per app.** Every actor of an app shares one VM's memory, and
+   nothing caps how many the node takes.
 4. **Stateless HTTP VMs keep no state.** Module-level state isn't shared and
    idle VMs are evicted. Fine for plain HTTP and SSE.
 5. **HTTP takes one more hop:** the caller's server to Services.
@@ -67,12 +73,11 @@ Document these for users when the rewrite ships.
    boot; the first HTTP request to each Services process for a release boots a
    stateless VM. A machine that has not run a release before downloads its
    package first.
-8. **Every actor counts the same** toward a node's maximum.
-9. **Nodes that can't start actors aren't detected,** the same as plain
+8. **Nodes that can't start actors aren't detected,** the same as plain
    RivetKit.
-10. **Redeploying Services moves every app's actors,** gracefully.
-11. **Per-VM CPU limits are unconfirmed.**
-12. **Logs are best effort.** One TEMP actor per app holds a capped window, and
+9. **Redeploying Services moves every app's actors,** gracefully.
+10. **Per-VM CPU limits are unconfirmed.**
+11. **Logs are best effort.** One TEMP actor per app holds a capped window, and
     agentOS drops lines past each VM's rate limit.
 
 # Later (not in the MVP)

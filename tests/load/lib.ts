@@ -1,5 +1,5 @@
 // What the load tests share: the stack under test, the proxy that records the
-// Engine's desired nodes requests, and the measurements.
+// Engine's scale-up requests, and the measurements.
 import {
 	copyFileSync,
 	mkdirSync,
@@ -50,12 +50,12 @@ export const B_MS = 708;
 export const W_MS = 22;
 export const SPIKE = { bMs: [515, 708], wMs: [17, 22] };
 
-/** One desired nodes request the Engine sent. */
+/** One scale-up request the Engine sent, for an actor that found no node. */
 export interface Asked {
 	atMs: number;
+	/** When Services answered, which it does once the node has connected. */
+	answeredMs: number;
 	app: string;
-	desiredNodes: number;
-	drain: string[];
 	/** What Services answered. */
 	status: number;
 }
@@ -63,7 +63,7 @@ export interface Asked {
 export interface Context {
 	stack: Stack;
 	apps: DynamicApps;
-	/** Every desired nodes request since the stack started. */
+	/** Every scale-up request since the stack started. */
 	asked: Asked[];
 	/** The app whose built release the tests' apps take by promotion. */
 	seed: { app: string; release: string };
@@ -112,9 +112,46 @@ export function round(value: number, digits = 1): number {
 	return Math.round(value * scale) / scale;
 }
 
+/** The latencies of a set of calls, and how many failed with each error. */
+export interface Timed {
+	count: number;
+	errors: Record<string, number>;
+	p50Ms: number;
+	p95Ms: number;
+	p99Ms: number;
+	maxMs: number;
+}
+
+export function timed(samples: number[], errors: string[]): Timed {
+	const counted: Record<string, number> = {};
+	for (const error of errors) counted[error] = (counted[error] ?? 0) + 1;
+	return {
+		count: samples.length,
+		errors: counted,
+		p50Ms: round(percentile(samples, 50)),
+		p95Ms: round(percentile(samples, 95)),
+		p99Ms: round(percentile(samples, 99)),
+		maxMs: round(samples.reduce((most, ms) => Math.max(most, ms), 0)),
+	};
+}
+
+/** Runs `task` on every item, at most `atOnce` at a time. */
+export async function each<T>(
+	items: T[],
+	atOnce: number,
+	task: (item: T) => Promise<void>,
+): Promise<void> {
+	let next = 0;
+	await Promise.all(
+		Array.from({ length: Math.min(atOnce, items.length) }, async () => {
+			while (next < items.length) await task(items[next++]);
+		}),
+	);
+}
+
 /**
- * Records every request for the Engine's desired nodes route and passes it
- * on to Services. Every pool's `desired_nodes` URL points here.
+ * Records every request for the Engine's scale-up route and passes it on to
+ * Services. Every pool's `scale_up` URL points here.
  */
 async function startProxy(
 	port: number,
@@ -142,21 +179,9 @@ async function startProxy(
 			console.warn("the proxy could not reach Services:", error);
 			answer = Buffer.from(String(error));
 		}
-		const app = /\/apps\/([^/]+)\/desired-nodes/.exec(request.url ?? "");
+		const app = /\/apps\/([^/]+)\/scale-up/.exec(request.url ?? "");
 		if (app) {
-			let sent: { desired_nodes?: number; drain?: string[] } = {};
-			try {
-				sent = JSON.parse(body.toString());
-			} catch {
-				// Recorded with no count.
-			}
-			asked.push({
-				atMs,
-				app: app[1],
-				desiredNodes: sent.desired_nodes ?? -1,
-				drain: sent.drain ?? [],
-				status,
-			});
+			asked.push({ atMs, answeredMs: Date.now(), app: app[1], status });
 		}
 		response.writeHead(status).end(answer);
 	});
@@ -196,18 +221,6 @@ export async function poolNodes(stack: Stack, app: string): Promise<string[]> {
 		`/pools/default/nodes?namespace=dynamic-app-${app}`,
 	);
 	return (body.nodes ?? []).map((node: { key: string }) => node.key);
-}
-
-/** The pool's own count of its nodes and the actors on them. */
-export async function poolStats(
-	stack: Stack,
-	app: string,
-): Promise<{ nodes: number; actors: number } | null> {
-	const { body } = await engine(
-		stack,
-		`/pools/default?namespace=dynamic-app-${app}`,
-	);
-	return body.stats ?? null;
 }
 
 /** The keys of the `agentOS` actors that are VMs of this app's nodes. */
@@ -274,15 +287,6 @@ export function metric(
 		total += Number(line.slice(line.lastIndexOf(" ") + 1));
 	}
 	return total;
-}
-
-/** Starts refused because the node was full, counted by the Engine. */
-export function refusals(text: string): number {
-	return metric(
-		text,
-		"rivet_state_machine_transition_seconds_count",
-		(labels) => labels.includes("start_refused"),
-	);
 }
 
 function childrenOf(pid: number): number[] {
@@ -409,6 +413,8 @@ export function describeError(error: unknown): string {
 export interface StackOptions {
 	/** Extra environment for the Engine. */
 	engineEnv?: Record<string, string>;
+	/** Extra environment for Services. */
+	servicesEnv?: Record<string, string>;
 }
 
 /**
@@ -448,9 +454,10 @@ export async function startStack(
 		await startEngine(stack);
 		const proxy = await startProxy(stack.port + 4, stack.servicesUrl, asked);
 		closers.push(proxy.close);
+		const servicesEnv = { ...options.servicesEnv, ...SERVICES_ENV };
 		await startServices(stack, {
 			DYNAMIC_APPS_SERVICES_URL: proxy.url,
-			...SERVICES_ENV,
+			...servicesEnv,
 		});
 		const apps = createDynamicApps({
 			endpoint: stack.endpoint,
@@ -467,7 +474,7 @@ export async function startStack(
 				servicesBinary: process.env.DYNAMIC_APPS_E2E_SERVICES_BINARY,
 				build: process.env.DYNAMIC_APPS_LOAD_BUILD ?? "not stated",
 				engineEnv: options.engineEnv ?? {},
-				servicesEnv: SERVICES_ENV,
+				servicesEnv,
 				spike: SPIKE,
 			},
 		};
