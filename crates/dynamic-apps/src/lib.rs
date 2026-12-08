@@ -46,6 +46,15 @@ pub use temp_store::TempS3Config;
 /// the cost of one idle VM per app for that minute.
 pub const DEFAULT_NODE_IDLE_EXIT_MS: u64 = 60_000;
 
+/// Experimental. The default of
+/// `DynamicAppsConfig::experimental_node_actor_hint`: half the awake actors
+/// one node ran on the default heap, because a node keeps filling after it
+/// has asked for another.
+pub const DEFAULT_EXPERIMENTAL_NODE_ACTOR_HINT: u32 = 900;
+
+/// Experimental. The default of `DynamicAppsConfig::experimental_max_nodes`.
+pub const DEFAULT_EXPERIMENTAL_MAX_NODES: u32 = 4;
+
 const MESSAGE_BYTES: u32 = 1024 * 1024;
 const SOURCE_MESSAGE_BYTES: u32 = 8 * 1024 * 1024;
 
@@ -69,6 +78,12 @@ pub struct DynamicAppsConfig {
 	/// How long an app's node runs no actor before its process exits and its
 	/// VM goes. The app's next actor call boots it again.
 	pub node_idle_exit_ms: u64,
+	/// Experimental. The number of actors at which a node asks for another
+	/// node of its app. It is a hint: nothing stops a node from taking more.
+	/// 0 sets no hint, and every app stays on one node.
+	pub experimental_node_actor_hint: u32,
+	/// Experimental. The most nodes an app gets that way.
+	pub experimental_max_nodes: u32,
 	pub stateless: Arc<dyn StatelessHttp>,
 }
 

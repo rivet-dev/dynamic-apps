@@ -172,7 +172,7 @@ pub struct AppState {
 	pub generation: u64,
 	/// The secret in the pool's scale-up URL.
 	pub scale_up_key: String,
-	/// The app's node, and for a moment the node that replaces it.
+	/// The app's nodes, and for a moment the nodes that replace them.
 	pub nodes: Vec<Node>,
 	/// The boot delay of each release whose nodes failed.
 	pub backoff: BTreeMap<String, Backoff>,
@@ -442,6 +442,10 @@ pub(crate) struct Deps {
 	pub(crate) release_url: ReleaseUrl,
 	/// How long a node runs no actor before its process exits.
 	pub(crate) node_idle_exit_ms: u64,
+	/// Experimental. The actors at which a node asks for another, or 0.
+	pub(crate) node_actor_hint: u32,
+	/// Experimental. The most nodes an app gets under load.
+	pub(crate) max_nodes: u32,
 	pub(crate) now_ms: Arc<dyn Fn() -> i64 + Send + Sync>,
 	pub(crate) pause: Pause,
 }
@@ -459,9 +463,9 @@ pub(crate) struct App<'a> {
 	pub(crate) change: &'a tokio::sync::Mutex<()>,
 	/// Held by a step of node work, so two never run at once.
 	pub(crate) stepping: &'a tokio::sync::Mutex<()>,
-	/// Held by the scale-up request that looks after the node, so requests
+	/// Held by the scale-up request that looks after the nodes, so requests
 	/// that arrive together share one boot. Holds when the Engine was last
-	/// seen to list the node.
+	/// seen to list a node.
 	pub(crate) scaling: &'a tokio::sync::Mutex<i64>,
 }
 
@@ -573,6 +577,8 @@ impl App<'_> {
 					state.scale_up_key
 				),
 				timeout_ms: SCALE_UP_TIMEOUT_MS,
+				experimental_actors_per_node_hint: Some(self.deps.node_actor_hint)
+					.filter(|hint| *hint > 0),
 			},
 		}
 	}
@@ -987,6 +993,8 @@ impl Parts {
 				engine_endpoint: shared.config.engine_endpoint.clone(),
 				release_url: shared.store.url_fn(),
 				node_idle_exit_ms: shared.config.node_idle_exit_ms,
+				node_actor_hint: shared.config.experimental_node_actor_hint,
+				max_nodes: shared.config.experimental_max_nodes,
 				now_ms: Arc::new(now_ms),
 				pause: Arc::new(|ms| {
 					Box::pin(tokio::time::sleep(Duration::from_millis(ms.max(0) as u64)))
@@ -1341,9 +1349,10 @@ impl Handles<ScaleUp> for AppActor {
 	fn handle(self: Arc<Self>, ctx: Ctx<Self>, action: ScaleUp) -> Self::Future {
 		Box::pin(async move {
 			// The Engine gets its answer once the node has connected, so the
-			// actor that waits finds it.
+			// actor that waits finds it. A load request is answered at once.
 			let scaled = Parts::new(&ctx)?.app(&self).scale_up(action).await;
-			// The node's lease is renewed from here on, whatever the answer.
+			// The node's lease is renewed from here on, whatever the answer,
+			// and a node that a load request added is booted.
 			self.step_soon(&ctx);
 			scaled
 		})

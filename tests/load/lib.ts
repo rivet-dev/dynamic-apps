@@ -50,14 +50,22 @@ export const B_MS = 708;
 export const W_MS = 22;
 export const SPIKE = { bMs: [515, 708], wMs: [17, 22] };
 
-/** One scale-up request the Engine sent, for an actor that found no node. */
+/**
+ * One scale-up request the Engine sent: for an actor that found no node or,
+ * with `reason` `load`, from a node that reached the pool's actor hint.
+ */
 export interface Asked {
 	atMs: number;
-	/** When Services answered, which it does once the node has connected. */
+	/** When Services answered: once the node has connected, or at once for a load request. */
 	answeredMs: number;
 	app: string;
 	/** What Services answered. */
 	status: number;
+	/** `load` for a load request. A request for an actor with no node has none. */
+	reason?: string;
+	/** A load request's node, and how many actors it held. */
+	node?: string;
+	actorCount?: number;
 }
 
 export interface Context {
@@ -181,7 +189,22 @@ async function startProxy(
 		}
 		const app = /\/apps\/([^/]+)\/scale-up/.exec(request.url ?? "");
 		if (app) {
-			asked.push({ atMs, answeredMs: Date.now(), app: app[1], status });
+			let sent: Record<string, unknown> = {};
+			try {
+				sent = JSON.parse(body.toString());
+			} catch {
+				// Not JSON: the proxy passes it on as it is.
+			}
+			asked.push({
+				atMs,
+				answeredMs: Date.now(),
+				app: app[1],
+				status,
+				reason: typeof sent.reason === "string" ? sent.reason : undefined,
+				node: typeof sent.node === "string" ? sent.node : undefined,
+				actorCount:
+					typeof sent.actor_count === "number" ? sent.actor_count : undefined,
+			});
 		}
 		response.writeHead(status).end(answer);
 	});
@@ -415,6 +438,8 @@ export interface StackOptions {
 	engineEnv?: Record<string, string>;
 	/** Extra environment for Services. */
 	servicesEnv?: Record<string, string>;
+	/** The app the tests' apps take by promotion. The load app by default. */
+	source?: Record<string, string>;
 }
 
 /**
@@ -479,7 +504,7 @@ export async function startStack(
 			},
 		};
 		const started = Date.now();
-		ctx.seed = await seed(ctx);
+		ctx.seed = await seed(ctx, options.source ?? loadApp());
 		ctx.environment.seedBuildMs = Date.now() - started;
 		return { ctx, stop };
 	} catch (error) {
@@ -488,14 +513,17 @@ export async function startStack(
 	}
 }
 
-/** Builds the load app once. A build fails when the machine is too busy, so it gets a second try. */
-async function seed(ctx: Context): Promise<{ app: string; release: string }> {
+/** Builds `source` as a new app once. A build fails when the machine is too busy, so it gets a second try. */
+export async function seed(
+	ctx: Context,
+	source: Record<string, string>,
+): Promise<{ app: string; release: string }> {
 	let last: unknown;
 	for (let attempt = 0; attempt < 2; attempt++) {
 		const app = unique("lt-seed");
 		try {
 			await ctx.apps.create(app);
-			const release = await ctx.apps.deploy(app, { source: loadApp() });
+			const release = await ctx.apps.deploy(app, { source });
 			return { app, release: release.id };
 		} catch (error) {
 			last = error;

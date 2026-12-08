@@ -28,6 +28,10 @@ pub struct PoolConfig {
 pub struct ScaleUpConfig {
 	pub url: String,
 	pub timeout_ms: u32,
+	/// Experimental. The number of actors at which a node of the pool asks the
+	/// same URL for another node, with a load request. Unset, no node asks.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub experimental_actors_per_node_hint: Option<u32>,
 }
 
 /// One node of a pool. `key` is the node's envoy key.

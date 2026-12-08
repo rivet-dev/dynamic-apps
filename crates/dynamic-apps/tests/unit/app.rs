@@ -280,6 +280,8 @@ impl Harness {
 				engine_endpoint: "http://engine.test:6420".to_owned(),
 				release_url: Arc::new(|digest| Ok(format!("http://store.test/{digest}"))),
 				node_idle_exit_ms: 60_000,
+				node_actor_hint: 900,
+				max_nodes: 4,
 				now_ms: Arc::new(move || now.load(Ordering::SeqCst)),
 				pause: Arc::new(move |ms| {
 					paused_clock.fetch_add(ms, Ordering::SeqCst);
@@ -372,6 +374,16 @@ fn env(pairs: &[(&str, &str)]) -> ConfigInput {
 }
 
 #[tokio::test]
+async fn an_actor_hint_of_zero_leaves_the_pool_without_one() {
+	let mut harness = Harness::new();
+	harness.deps.node_actor_hint = 0;
+	harness.app().create(ConfigInput::default()).await.unwrap();
+	// No node of the pool ever asks for another: the app stays on one node.
+	let pool = harness.engine.pools.lock().unwrap()[0].clone();
+	assert_eq!(pool.scale_up.experimental_actors_per_node_hint, None);
+}
+
+#[tokio::test]
 async fn create_refuses_reserved_env_keys() {
 	let harness = Harness::new();
 	for key in ["RIVET_TOKEN", "RIVETKIT_RUNTIME", "PORT", "NODE_ENV"] {
@@ -413,6 +425,8 @@ async fn create_refuses_reserved_env_keys() {
 	// Longer than a scale-up request waits for its node, shorter than an
 	// actor's caller waits.
 	assert_eq!(pool.scale_up.timeout_ms, 35_000);
+	// A node that holds this many actors asks for another node.
+	assert_eq!(pool.scale_up.experimental_actors_per_node_hint, Some(900));
 	let key = harness.state().scale_up_key;
 	assert_eq!(key.len(), 64);
 	assert_eq!(

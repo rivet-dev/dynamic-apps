@@ -1,8 +1,10 @@
-//! An app's node: the one VM that runs its actors. The Engine asks for it
-//! when an actor finds no node, and the app actor boots it and answers once
-//! it has connected. The node's process exits by itself after it has run no
-//! actor for a while, so an idle app has no VM. The app actor also replaces
-//! the node when the release or its config changes.
+//! An app's nodes: the VMs that run its actors. The Engine asks for one when
+//! an actor finds no node, and the app actor boots it and answers once it has
+//! connected. Experimentally, a node that reaches the pool's actor hint asks
+//! for another, and the app actor boots one more, up to a few per app. A
+//! node's process exits by itself after it has run no actor for a while, so
+//! an idle app has no VM. The app actor also replaces each node when the
+//! release or its config changes.
 
 use anyhow::{bail, Context, Result};
 use futures_util::future::join_all;
@@ -86,6 +88,9 @@ pub struct Node {
 	pub signaled: bool,
 	/// A replacement was added for it. It drains once the replacement is up.
 	pub retiring: bool,
+	/// The node this one was added to replace.
+	#[serde(default)]
+	pub replaces: Option<String>,
 }
 
 /// How long a release that failed to boot waits before its next boot.
@@ -98,11 +103,15 @@ pub struct Backoff {
 
 /// The Engine's request to an app's scale-up URL: the URL's key. What the
 /// Engine posts with it names the actor that found no node, which changes
-/// nothing: every actor of an app shares the app's one node.
+/// nothing: every actor of an app shares the app's nodes.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ScaleUp {
 	pub key: String,
+	/// Experimental. Set for a load request: the node that reached the
+	/// pool's actor hint and asks for another node.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub load: Option<String>,
 }
 
 /// The key of the `agentOS` actor that is this node's VM.
@@ -140,12 +149,41 @@ impl Work {
 }
 
 impl AppState {
-	/// The app's node: the one that is neither draining nor being replaced.
-	fn live_node(&self) -> Option<&Node> {
-		self.nodes.iter().find(|node| node.live())
+	/// The app's nodes: those that are neither draining nor being replaced.
+	fn live_nodes(&self) -> impl Iterator<Item = &Node> {
+		self.nodes.iter().filter(|node| node.live())
 	}
 
-	fn add_node(&mut self, now: i64) {
+	/// Whether the release that serves failed to boot and waits out its delay.
+	fn backing_off(&self, now: i64) -> bool {
+		self.active_release
+			.as_ref()
+			.and_then(|release| self.backoff.get(release))
+			.is_some_and(|backoff| now < backoff.until_ms)
+	}
+
+	/// Experimental. A node reached the pool's actor hint and asks for
+	/// another. Adds one, which the next step boots, when the node that asks
+	/// is a node of the app, no node is on its way and the app has fewer
+	/// than `max_nodes`. Returns whether it did.
+	fn add_node_for_load(&mut self, sender: &str, max_nodes: usize, now: i64) -> bool {
+		let booting = self
+			.nodes
+			.iter()
+			.any(|node| node.state == NodeState::Booting);
+		let may_add = !self.deleting
+			&& self.active_release.is_some()
+			&& self.live_nodes().any(|node| node.id == sender)
+			&& !booting
+			&& self.live_nodes().count() < max_nodes
+			&& !self.backing_off(now);
+		if may_add {
+			self.add_node(now, None);
+		}
+		may_add
+	}
+
+	fn add_node(&mut self, now: i64, replaces: Option<String>) {
 		let Some(release) = self.active_release.clone() else {
 			return;
 		};
@@ -162,6 +200,7 @@ impl AppState {
 			checks: 0,
 			signaled: false,
 			retiring: false,
+			replaces,
 		});
 	}
 
@@ -199,26 +238,46 @@ impl AppState {
 			.retain(|release, _| known.contains(&release.as_str()));
 
 		if self.active_release.is_some() {
-			// A node of an older generation, or near the end of its token,
-			// is replaced: the new one first.
 			let generation = self.generation;
-			let stale = self.nodes.iter().position(|node| {
+			// A node near the end of its token runs what the app should run,
+			// so it stays until the node that replaces it is connected. When
+			// that one did not come up, the old node is the app's node again,
+			// and is replaced again below.
+			let replaced: Vec<String> = self
+				.nodes
+				.iter()
+				.filter_map(|node| node.replaces.clone())
+				.collect();
+			for node in &mut self.nodes {
+				if node.retiring
+					&& node.state == NodeState::Ready
+					&& node.generation == generation
+					&& !replaced.contains(&node.id)
+				{
+					node.retiring = false;
+				}
+			}
+			// Each node of an older generation, or near the end of its token,
+			// is replaced by one new node: the new one first.
+			while let Some(index) = self.nodes.iter().position(|node| {
 				node.live()
 					&& (node.generation != generation || now - node.born_ms >= REPLACE_AGE_MS)
-			});
-			if let Some(index) = stale {
-				if self.nodes[index].state == NodeState::Booting {
+			}) {
+				let replaces = if self.nodes[index].state == NodeState::Booting {
 					// It runs no actor yet, so it just goes.
 					work.destroy.push(self.nodes.remove(index).id);
+					None
 				} else {
 					self.nodes[index].retiring = true;
-				}
-				self.add_node(now);
+					Some(self.nodes[index].id.clone())
+				};
+				self.add_node(now, replaces);
 			}
 		}
 
 		// The old nodes go once no new node is still on its way: each is
-		// ready, or was given up.
+		// ready, or was given up. A node of an older generation goes even
+		// when the new node was given up, so old code never keeps serving.
 		let arriving = self
 			.nodes
 			.iter()
@@ -343,8 +402,20 @@ impl AppState {
 		};
 		let stable = |node: &Node| node.ready_ms.is_some_and(|ready| now - ready >= STABLE_MS);
 		if process == Process::Running {
+			// A node that connected after its release last failed to boot,
+			// and stayed, shows that the release boots again. One that was
+			// there before the failure shows nothing: it runs beside the
+			// node that failed, as a node does while it is replaced.
 			let node = &self.nodes[index];
-			if node.state == NodeState::Ready && stable(node) {
+			let failed_ms = self
+				.backoff
+				.get(&node.release)
+				.map(|backoff| backoff.until_ms - backoff.delay_ms);
+			let since = node.ready_ms.zip(failed_ms);
+			if node.state == NodeState::Ready
+				&& stable(node)
+				&& since.is_some_and(|(ready, failed)| ready >= failed)
+			{
 				self.backoff.remove(&node.release);
 			}
 			return false;
@@ -439,15 +510,35 @@ fn connected_keys(nodes: &[PoolNode]) -> Vec<String> {
 }
 
 impl App<'_> {
-	/// The Engine found no node for one of the app's actors. Makes sure the
-	/// app's node is connected, booting it when there is none, and returns
-	/// once the Engine lists it. Requests that arrive together share one
-	/// boot. An app that is being deleted refuses, and boots nothing.
+	/// The Engine found no node for one of the app's actors. Makes sure a
+	/// node of the app is connected, booting one when there is none, and
+	/// returns once the Engine lists it. Requests that arrive together share
+	/// one boot. An app that is being deleted refuses, and boots nothing.
+	///
+	/// Experimental: a load request, from a node that reached the pool's
+	/// actor hint, returns at once. It adds one node when the app may have
+	/// one more, and the caller's next step boots it.
 	pub(crate) async fn scale_up(&self, input: ScaleUp) -> Result<()> {
 		let arrived = self.now();
 		let state = self.created()?;
 		if !same_bytes(input.key.as_bytes(), state.scale_up_key.as_bytes()) {
 			return Err(user_error("forbidden", "the scale-up key is wrong"));
+		}
+		if let Some(sender) = &input.load {
+			let max_nodes = self.deps.max_nodes as usize;
+			// One change of the state, so two nodes that ask together add one.
+			let (added, nodes) = self.change_state(|state| {
+				let added = state.add_node_for_load(sender, max_nodes, arrived);
+				(added, state.nodes.len())
+			});
+			tracing::info!(
+				app_id = self.app_id,
+				node_id = sender,
+				added,
+				nodes,
+				"experimental load request"
+			);
+			return Ok(());
 		}
 		tracing::debug!(step = "app.scale_up", app_id = self.app_id, "cold path");
 
@@ -464,10 +555,11 @@ impl App<'_> {
 		Ok(())
 	}
 
-	/// Boots the app's node when there is none and waits, until `deadline`,
-	/// for the Engine to list it. A node that was connected and whose process
-	/// has exited is dropped and booted again. One whose process exits before
-	/// it connects is a boot that failed, and ends the wait.
+	/// Boots a node when the app has none and waits, until `deadline`, for the
+	/// Engine to list a node of the app. Every node that was connected and
+	/// whose process has exited is dropped, and one is booted when none is
+	/// left. A node whose process exits before it connects is a boot that
+	/// failed, and ends the wait when no other node is on its way.
 	async fn ensure_node(&self, deadline: i64) -> Result<()> {
 		let unavailable = |reason: String| user_error("node_unavailable", reason);
 		loop {
@@ -480,37 +572,35 @@ impl App<'_> {
 					format!("app {} has no active release", self.app_id),
 				));
 			};
-			let Some(node) = state.live_node().cloned() else {
+			let live: Vec<Node> = state.live_nodes().cloned().collect();
+			if live.is_empty() {
 				// Nothing boots without a request, so a release that failed
 				// to boot waits here and not in the state.
-				let waiting = state
-					.backoff
-					.get(&release)
-					.is_some_and(|backoff| now < backoff.until_ms);
-				if waiting {
+				if state.backing_off(now) {
 					return Err(unavailable(format!(
 						"release {release} failed to boot and is not booted again yet"
 					)));
 				}
 				self.change_state(|state| {
-					if state.live_node().is_none() {
-						state.add_node(now);
+					if state.live_nodes().next().is_none() {
+						state.add_node(now, None);
 					}
 				});
 				continue;
-			};
+			}
 
-			if node.spawned_ms.is_none() {
+			if live.iter().any(|node| node.spawned_ms.is_none()) {
 				self.step().await;
 				// A node that was not spawned and is still there waits for
 				// its release's boot delay.
-				let waiting = self
-					.store
-					.get()
-					.nodes
-					.iter()
-					.any(|other| other.id == node.id && other.spawned_ms.is_none());
-				if waiting {
+				let state = self.store.get();
+				let waiting = live.iter().find(|node| {
+					state
+						.nodes
+						.iter()
+						.any(|other| other.id == node.id && other.spawned_ms.is_none())
+				});
+				if let Some(node) = waiting {
 					return Err(unavailable(format!(
 						"release {} failed to boot and is not booted again yet",
 						node.release
@@ -532,17 +622,21 @@ impl App<'_> {
 			// is about to. One that is booting is looked at as each of
 			// `CHECKS_MS` passes. A node whose process is gone is dropped
 			// here, and the next round boots another or tells why not.
-			let spawned = node.spawned_ms.unwrap_or(now);
-			let look = node.state == NodeState::Ready || node.check_due(now - spawned);
-			if look && !connected.contains(&node.id) {
-				self.renew(std::slice::from_ref(&node)).await;
-				let dropped = !self
-					.store
-					.get()
-					.nodes
-					.iter()
-					.any(|other| other.id == node.id);
-				if dropped {
+			let looked: Vec<Node> = live
+				.iter()
+				.filter(|node| {
+					let spawned = node.spawned_ms.unwrap_or(now);
+					let look = node.state == NodeState::Ready || node.check_due(now - spawned);
+					look && !connected.contains(&node.id)
+				})
+				.cloned()
+				.collect();
+			self.renew(&looked).await;
+			let state = self.store.get();
+			let mut changed = false;
+			for node in &looked {
+				if !state.nodes.iter().any(|other| other.id == node.id) {
+					changed = true;
 					continue;
 				}
 				// Its process still runs. A node that was connected and that
@@ -562,22 +656,25 @@ impl App<'_> {
 							node.drain(now);
 						}
 					});
-					continue;
+					changed = true;
 				}
+			}
+			if changed {
+				continue;
 			}
 			let given_up = self.change_state(|state| state.checked(&connected, now));
 			join_all(given_up.iter().map(|id| self.destroy_vm(id))).await;
-			if connected.contains(&node.id) {
+			if let Some(node) = live.iter().find(|node| connected.contains(&node.id)) {
 				tracing::debug!(
 					step = "node.ready",
 					app_id = self.app_id,
 					node_id = node.id,
-					elapsed_ms = now - spawned,
+					elapsed_ms = now - node.spawned_ms.unwrap_or(now),
 					"cold path"
 				);
 				return Ok(());
 			}
-			if given_up.contains(&node.id) {
+			if live.iter().all(|node| given_up.contains(&node.id)) {
 				return Err(unavailable(format!(
 					"the node did not connect within {GIVE_UP_MS} ms"
 				)));

@@ -75,6 +75,7 @@ fn pool_config() -> PoolConfig {
 		scale_up: ScaleUpConfig {
 			url: "http://services.internal/dynamic-apps/v1/apps/acme/scale-up?key=abc".into(),
 			timeout_ms: 35_000,
+			experimental_actors_per_node_hint: Some(900),
 		},
 	}
 }
@@ -99,9 +100,34 @@ async fn the_engine_client_sends_the_pool_body_the_engine_expects() {
 				"scale_up": {
 					"url": "http://services.internal/dynamic-apps/v1/apps/acme/scale-up?key=abc",
 					"timeout_ms": 35000,
+					"experimental_actors_per_node_hint": 900,
 				},
 			}),
 		}]
+	);
+}
+
+#[tokio::test]
+async fn a_pool_with_no_actor_hint_is_sent_without_the_field() {
+	let engine = StubEngine::start(|_| (200, json!({ "pool": {} }))).await;
+	let mut pool = pool_config();
+	pool.scale_up.experimental_actors_per_node_hint = None;
+	engine
+		.client()
+		.put_pool("dynamic-app-acme", &pool)
+		.await
+		.unwrap();
+
+	// The body an Engine that does not know the hint takes.
+	assert_eq!(
+		engine.received()[0].body,
+		json!({
+			"drain_on_version_upgrade": true,
+			"scale_up": {
+				"url": "http://services.internal/dynamic-apps/v1/apps/acme/scale-up?key=abc",
+				"timeout_ms": 35000,
+			},
+		})
 	);
 }
 

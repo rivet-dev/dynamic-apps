@@ -90,7 +90,8 @@ test("an actor keeps state, sends events and runs its sleep hook across an activ
 
 		// The Engine's request for a node carries the pool's key. With the
 		// node connected the request is answered at once, and a wrong or
-		// missing key is refused. What the Engine posts with it is not read.
+		// missing key is refused. What the Engine posts with it names the
+		// actor, which is not read.
 		const { body } = await engine(`/pools/default?namespace=${namespace}`);
 		const ask = (url: string) =>
 			fetch(url, {

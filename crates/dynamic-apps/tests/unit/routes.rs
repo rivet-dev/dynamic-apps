@@ -355,8 +355,8 @@ async fn an_app_that_opens_no_port_is_502() {
 #[tokio::test]
 async fn the_scale_up_route_forwards_the_key_and_answers_as_the_app_does() {
 	let fixture = fixture();
-	// What the Engine posts when an actor finds no node. The route reads
-	// none of it: the key in the URL names the app.
+	// What the Engine posts when an actor finds no node. It has no `reason`,
+	// so the route passes on only the key in the URL, which names the app.
 	let body = r#"{"namespace":"dynamic-app-acme","pool":"default","actor_name":"counter","actor_id":"d97pbq1nyqxw1w5qdwz0iirbqiblh2"}"#;
 	let post = |app_id: &str, key: &str| {
 		Request::builder()
@@ -409,6 +409,49 @@ async fn the_scale_up_route_forwards_the_key_and_answers_as_the_app_does() {
 		fixture.get("/apps/acme/scale-up?key=right-key", None).await,
 		StatusCode::METHOD_NOT_ALLOWED
 	);
+}
+
+#[tokio::test]
+async fn the_scale_up_route_passes_a_load_request_on() {
+	let fixture = fixture();
+	let post = |key: &str, body: &str| {
+		Request::builder()
+			.method("POST")
+			.uri(format!("/apps/acme/scale-up?key={key}"))
+			.header("content-type", "application/json")
+			.body(Body::from(body.to_owned()))
+			.unwrap()
+	};
+	// What the Engine posts when a start brings a node to the pool's hint.
+	let load = r#"{"namespace":"dynamic-app-acme","pool":"default","actor_name":"counter","actor_id":"d97pbq1nyqxw1w5qdwz0iirbqiblh2","reason":"load","node":"9a3e24f5-01a0-4b6c-988d-de5d6c80f10b","actor_count":900}"#;
+
+	let (status, _, answer) = fixture.send(post("right-key", load)).await;
+	assert_eq!(status, StatusCode::OK);
+	assert_eq!(answer, "");
+	// The app's actor is told which node asks.
+	let scale_ups = fixture.apps.scale_ups.lock().unwrap().clone();
+	assert_eq!(scale_ups.len(), 1);
+	assert_eq!(
+		serde_json::to_value(&scale_ups[0].1).unwrap(),
+		json!({ "key": "right-key", "load": "9a3e24f5-01a0-4b6c-988d-de5d6c80f10b" })
+	);
+
+	// A load request with a wrong key is refused, like any other.
+	for key in ["wrong", ""] {
+		assert_eq!(fixture.send(post(key, load)).await.0, StatusCode::FORBIDDEN);
+	}
+	assert_eq!(fixture.apps.scale_ups.lock().unwrap().len(), 1);
+
+	// Any other reason, and a body that is not JSON, is a request for an
+	// actor that found no node.
+	for body in [r#"{"reason":"other","node":"n"}"#, "not json", ""] {
+		assert_eq!(
+			fixture.send(post("right-key", body)).await.0,
+			StatusCode::OK
+		);
+		let last = fixture.apps.scale_ups.lock().unwrap().pop().unwrap().1;
+		assert_eq!(last.load, None);
+	}
 }
 
 #[test]

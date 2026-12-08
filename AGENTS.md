@@ -35,7 +35,11 @@ only with Nathan's sign-off.
    Services boots the app's one node VM and answers once it has connected.
    Never poll actor counts. The multi-node design (an actor maximum per node,
    a desired node count, a drain list) is shelved on the bookmark
-   `dynamic-apps-multinode`.
+   `dynamic-apps-multinode`. Experimental scale-out (Dec 8, 2026): a node
+   that reaches the pool's actor hint makes the Engine send a load request
+   to the same endpoint, and Services boots one more node VM in the
+   background, up to a few per app. The hint is not a limit, and no actor
+   waits for the new node.
 8. **Releases are immutable,** built in Services inside an agentOS VM.
    Promotion reuses the built package.
 9. **Releases are kept in an S3 bucket, temporarily,** until the Files API
@@ -62,8 +66,9 @@ Document these for users when the rewrite ships.
 
 1. **No secrets.** App environment values are plain and can be read back.
 2. **No host functions.** App code can't call back into the caller's server.
-3. **One node per app.** Every actor of an app shares one VM's memory, and
-   nothing caps how many the node takes.
+3. **A few nodes per app.** An app's actors share the memory of the node
+   they run on, and nothing caps how many a node takes. More nodes come
+   under load, by actor count only (experimental).
 4. **Stateless HTTP VMs keep no state.** Module-level state isn't shared and
    idle VMs are evicted. Fine for plain HTTP and SSE.
 5. **HTTP takes one more hop:** the caller's server to Services.

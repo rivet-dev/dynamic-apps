@@ -13,10 +13,11 @@ now.
 2. **App code cannot call your server through Rivet.** There are no host
    functions. An app that needs your API calls it over the network, with
    `vm.network` set to `allow`.
-3. **One node per app.** Every actor of an app runs in the same VM and
-   shares its memory. Rivet does not limit how many actors the node takes or
-   look at how much memory they use. Set `vm.memoryMb` for the actors you
-   expect to be awake at once.
+3. **A few nodes per app, and no actor limit.** An app's actors share the
+   memory of the node they run on. Rivet adds nodes under load, up to four
+   per app (experimental), by counting awake actors. It does not limit how
+   many actors a node takes or look at how much memory they use. Set
+   `vm.memoryMb` for the actors you expect to be awake at once.
 4. **HTTP VMs keep no state.** An app's HTTP server may run in several VMs,
    and an idle VM is stopped. Values kept in memory are not shared and do not
    last. Keep state in actors.

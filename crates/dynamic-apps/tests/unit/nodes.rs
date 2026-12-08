@@ -114,6 +114,7 @@ impl Fixture {
 	fn request(&self) -> ScaleUp {
 		ScaleUp {
 			key: self.harness.state().scale_up_key,
+			load: None,
 		}
 	}
 
@@ -193,6 +194,33 @@ impl Fixture {
 		ready[0].clone()
 	}
 
+	/// The node reached the pool's actor hint and asks for another node.
+	async fn load(&self, sender: &str) -> Result<()> {
+		let request = ScaleUp {
+			load: Some(sender.to_owned()),
+			..self.request()
+		};
+		self.harness.app().scale_up(request).await
+	}
+
+	/// Brings the app to this many ready nodes: the first by a request that
+	/// found no node, each further one by a load request of the first.
+	async fn ready_nodes(&self, count: usize) -> Vec<String> {
+		let first = self.ready().await;
+		for _ in 1..count {
+			self.load(&first).await.unwrap();
+			// The step after the request boots the node, and the node's
+			// first check finds it connected.
+			self.step().await;
+			self.connect_all();
+			self.advance(2_000);
+			self.step().await;
+		}
+		let ready = self.ids(NodeState::Ready);
+		assert_eq!(ready.len(), count);
+		ready
+	}
+
 	/// The node's app exits with this code, and its envoy is gone with it.
 	fn exit(&self, id: &str, code: i64) {
 		let mut world = self.world.lock().unwrap();
@@ -235,7 +263,10 @@ async fn a_wrong_key_is_refused() {
 		let error = fixture
 			.harness
 			.app()
-			.scale_up(ScaleUp { key: wrong })
+			.scale_up(ScaleUp {
+				key: wrong,
+				load: None,
+			})
 			.await
 			.unwrap_err();
 		assert_eq!(error_code(&error), "user.forbidden");
@@ -671,6 +702,7 @@ async fn a_scale_up_with_no_active_release_is_refused() {
 		.app()
 		.scale_up(ScaleUp {
 			key: harness.state().scale_up_key,
+			load: None,
 		})
 		.await
 		.unwrap_err();
@@ -720,6 +752,83 @@ async fn a_node_is_replaced_before_it_is_23_hours_old_new_first() {
 	assert_eq!(fixture.destroyed(), [old]);
 	assert_eq!(fixture.ids(NodeState::Ready).len(), 1);
 	assert!(fixture.now() - born < 23 * 3_600_000);
+}
+
+#[tokio::test]
+async fn a_node_whose_replacement_at_23_hours_does_not_come_up_stays_and_is_replaced_again() {
+	let fixture = Fixture::new().await;
+	let release = fixture.harness.state().active_release.unwrap();
+	let old = fixture.ready().await;
+	fixture.connect_never();
+	let born = fixture.nodes()[0].born_ms;
+	let waiting = |fixture: &Fixture| {
+		let nodes = fixture.nodes();
+		assert_eq!(nodes.len(), 2);
+		// The old node still runs the app's actors: nothing told it to stop.
+		assert_eq!(
+			(nodes[0].id.as_str(), nodes[0].state),
+			(old.as_str(), NodeState::Ready)
+		);
+		assert!(fixture.signaled().is_empty());
+		// Another node to replace it waits for the release's boot delay.
+		assert_eq!(
+			(nodes[1].state, nodes[1].spawned_ms),
+			(NodeState::Booting, None)
+		);
+		assert_eq!(nodes[1].replaces.as_deref(), Some(old.as_str()));
+	};
+
+	// The node nears the end of its token, and the node that should
+	// replace it does not boot.
+	fixture.world.lock().unwrap().spawn_fails = true;
+	fixture
+		.harness
+		.clock
+		.store(born + REPLACE_AGE_MS, Ordering::SeqCst);
+	assert_eq!(fixture.step().await, Some(fixture.now() + 5_000));
+	waiting(&fixture);
+	assert_eq!(fixture.harness.state().backoff[&release].delay_ms, 5_000);
+	assert_eq!(fixture.spawned().len(), 2);
+
+	// The second boots when the delay is over, and never reaches the
+	// Engine. It is given up thirty seconds later, and the old node stays.
+	fixture.world.lock().unwrap().spawn_fails = false;
+	fixture.advance(5_000);
+	fixture.step().await;
+	assert_eq!(fixture.spawned().len(), 3);
+	fixture.advance(30_000);
+	fixture.step().await;
+	waiting(&fixture);
+	assert_eq!(fixture.harness.state().backoff[&release].delay_ms, 10_000);
+	assert_eq!(fixture.destroyed().len(), 2);
+
+	// The third connects. Only then is the old node told to stop.
+	fixture.advance(10_000);
+	fixture.step().await;
+	assert_eq!(fixture.spawned().len(), 4);
+	fixture.connect_all();
+	fixture.advance(2_000);
+	fixture.step().await;
+	assert_eq!(fixture.ids(NodeState::Draining), std::slice::from_ref(&old));
+	assert_eq!(fixture.signaled(), std::slice::from_ref(&old));
+	assert_eq!(fixture.ids(NodeState::Ready).len(), 1);
+}
+
+#[tokio::test]
+async fn a_new_release_whose_node_does_not_come_up_still_drains_the_old_node() {
+	let fixture = Fixture::new().await;
+	let old = fixture.ready().await;
+	fixture.connect_never();
+
+	// A second release serves, and its node does not boot. The old node
+	// runs the release that was replaced, so it goes all the same.
+	fixture.world.lock().unwrap().spawn_fails = true;
+	let second = fixture.harness.deploy("b", true).await;
+	fixture.step().await;
+	assert_eq!(fixture.harness.state().backoff[&second].delay_ms, 5_000);
+	assert_eq!(fixture.ids(NodeState::Draining), std::slice::from_ref(&old));
+	assert_eq!(fixture.signaled(), std::slice::from_ref(&old));
+	assert_eq!(fixture.nodes().len(), 1);
 }
 
 #[tokio::test]
@@ -828,4 +937,351 @@ async fn a_scale_up_that_waits_for_its_node_ends_when_the_app_is_deleted() {
 	assert_eq!(fixture.pauses(), 4);
 	// The node it booted is in the state, where `delete` finds its VM.
 	assert_eq!(fixture.nodes().len(), 1);
+}
+
+#[tokio::test]
+async fn a_load_request_boots_a_second_node_and_is_answered_at_once() {
+	let fixture = Fixture::new().await;
+	let first = fixture.ready().await;
+	fixture.connect_never();
+	// Long after the node connected, so no earlier request answers this one.
+	fixture.advance(60_000);
+	let (pauses, lists, calls) = (
+		fixture.pauses(),
+		fixture.lists(),
+		fixture.harness.vms.calls().len(),
+	);
+
+	// The first node reached the hint. The answer waits for nothing: no
+	// look at the Engine, no call to a VM.
+	fixture.load(&first).await.unwrap();
+	assert_eq!(fixture.pauses(), pauses);
+	assert_eq!(fixture.lists(), lists);
+	assert_eq!(fixture.harness.vms.calls().len(), calls);
+	let nodes = fixture.nodes();
+	assert_eq!(nodes.len(), 2);
+	assert_eq!(nodes[1].state, NodeState::Booting);
+	assert_eq!(nodes[1].spawned_ms, None);
+
+	// The step after the answer boots it, beside the node that asked.
+	let next = fixture.step().await;
+	let second = fixture.nodes()[1].id.clone();
+	assert_eq!(fixture.spawned(), [first.clone(), second.clone()]);
+	assert_eq!(fixture.ids(NodeState::Ready), std::slice::from_ref(&first));
+	// Its first check is two seconds after the spawn.
+	assert_eq!(next, Some(fixture.now() + 2_000));
+	fixture.connect_all();
+	fixture.advance(2_000);
+	fixture.step().await;
+	assert_eq!(fixture.ids(NodeState::Ready), [first, second]);
+	assert!(fixture.destroyed().is_empty());
+	assert!(fixture.signaled().is_empty());
+
+	// `status` lists both.
+	let status = fixture.harness.app().status().await.unwrap();
+	assert_eq!(status.state, "running");
+	assert_eq!(status.nodes.len(), 2);
+}
+
+#[tokio::test]
+async fn a_load_request_while_a_node_boots_adds_nothing() {
+	let fixture = Fixture::new().await;
+	let first = fixture.ready().await;
+	fixture.connect_never();
+
+	// The node asks again while the node it asked for is on its way: before
+	// its VM is up, and after its app was spawned.
+	fixture.load(&first).await.unwrap();
+	fixture.load(&first).await.unwrap();
+	assert_eq!(fixture.nodes().len(), 2);
+	fixture.step().await;
+	fixture.load(&first).await.unwrap();
+	assert_eq!(fixture.nodes().len(), 2);
+	assert_eq!(fixture.spawned().len(), 2);
+
+	// Two nodes that reach the hint together add one node between them.
+	fixture.connect_all();
+	fixture.advance(2_000);
+	fixture.step().await;
+	let ready = fixture.ids(NodeState::Ready);
+	assert_eq!(ready.len(), 2);
+	let apps: Vec<_> = (0..8).map(|_| fixture.harness.app()).collect();
+	let asks = apps.iter().enumerate().map(|(index, app)| {
+		app.scale_up(ScaleUp {
+			load: Some(ready[index % 2].clone()),
+			..fixture.request()
+		})
+	});
+	assert!(join_all(asks).await.iter().all(Result::is_ok));
+	assert_eq!(fixture.nodes().len(), 3);
+	assert_eq!(fixture.ids(NodeState::Booting).len(), 1);
+}
+
+#[tokio::test]
+async fn a_load_request_at_the_most_nodes_adds_nothing() {
+	let mut fixture = Fixture::new().await;
+	fixture.harness.deps.max_nodes = 3;
+	let ready = fixture.ready_nodes(3).await;
+
+	// Every node of the app is past the hint, and the app is at its most.
+	for node in &ready {
+		fixture.load(node).await.unwrap();
+	}
+	assert_eq!(fixture.nodes().len(), 3);
+	assert_eq!(fixture.ids(NodeState::Ready), ready);
+	fixture.step().await;
+	assert_eq!(fixture.spawned().len(), 3);
+
+	// A node that left makes room for one more.
+	fixture.exit(&ready[2], 0);
+	fixture.advance(30_000);
+	fixture.step().await;
+	assert_eq!(fixture.nodes().len(), 2);
+	fixture.load(&ready[0]).await.unwrap();
+	assert_eq!(fixture.nodes().len(), 3);
+}
+
+#[tokio::test]
+async fn a_load_request_from_a_node_that_is_not_the_apps_adds_nothing() {
+	let fixture = Fixture::new().await;
+	let old = fixture.ready().await;
+	fixture.connect_never();
+
+	// A node the app never had, and no node at all.
+	for sender in ["9a3e24f5-01a0-4b6c-988d-de5d6c80f10b", ""] {
+		fixture.load(sender).await.unwrap();
+		assert_eq!(fixture.nodes().len(), 1);
+	}
+
+	// A node on its way out: a new release replaced it, and it drains.
+	fixture.harness.deploy("b", true).await;
+	fixture.step().await;
+	fixture.connect_all();
+	fixture.advance(2_000);
+	fixture.step().await;
+	assert_eq!(fixture.ids(NodeState::Draining), std::slice::from_ref(&old));
+	assert_eq!(fixture.nodes().len(), 2);
+	fixture.load(&old).await.unwrap();
+	assert_eq!(fixture.nodes().len(), 2);
+	assert_eq!(fixture.spawned().len(), 2);
+}
+
+#[tokio::test]
+async fn a_load_request_while_the_release_backs_off_adds_nothing() {
+	let fixture = Fixture::new().await;
+	let release = fixture.harness.state().active_release.unwrap();
+	let first = fixture.ready().await;
+	fixture.connect_never();
+
+	// The node that a load request asked for does not boot.
+	fixture.world.lock().unwrap().spawn_fails = true;
+	fixture.load(&first).await.unwrap();
+	fixture.step().await;
+	assert_eq!(fixture.nodes().len(), 1);
+	assert_eq!(fixture.harness.state().backoff[&release].delay_ms, 5_000);
+	// The node that asked is untouched.
+	assert_eq!(fixture.ids(NodeState::Ready), std::slice::from_ref(&first));
+
+	// The full node asks again, a quarter of the hint later. The release
+	// is not booted in a loop: nothing is added until its delay is over.
+	fixture.world.lock().unwrap().spawn_fails = false;
+	fixture.advance(4_999);
+	fixture.load(&first).await.unwrap();
+	assert_eq!(fixture.nodes().len(), 1);
+	fixture.advance(1);
+	fixture.load(&first).await.unwrap();
+	assert_eq!(fixture.nodes().len(), 2);
+}
+
+#[tokio::test]
+async fn a_load_request_is_refused_with_a_wrong_key_and_for_an_app_being_deleted() {
+	let fixture = Fixture::new().await;
+	let first = fixture.ready().await;
+
+	let error = fixture
+		.harness
+		.app()
+		.scale_up(ScaleUp {
+			key: "0".repeat(64),
+			load: Some(first.clone()),
+		})
+		.await
+		.unwrap_err();
+	assert_eq!(error_code(&error), "user.forbidden");
+	assert_eq!(fixture.nodes().len(), 1);
+
+	// `delete` has started: the request is refused and adds no node.
+	fixture
+		.harness
+		.store
+		.change(&mut |state| state.deleting = true);
+	let error = fixture.load(&first).await.unwrap_err();
+	assert_eq!(error_code(&error), "user.app_deleting");
+	assert_eq!(fixture.nodes().len(), 1);
+}
+
+#[tokio::test]
+async fn a_request_that_finds_no_node_drops_every_node_that_exited_and_boots_one() {
+	let fixture = Fixture::new().await;
+	let old = fixture.ready_nodes(3).await;
+
+	// Every node ran no actor for its idle exit time and left.
+	fixture.advance(20_000);
+	for node in &old {
+		fixture.exit(node, 0);
+	}
+
+	// The next actor call finds no node. One request drops all three and
+	// boots one node, not three.
+	fixture.connect_after(1);
+	fixture.scale_up().await.unwrap();
+	let mut destroyed = fixture.destroyed();
+	destroyed.sort();
+	let mut expected = old.clone();
+	expected.sort();
+	assert_eq!(destroyed, expected);
+	let ready = fixture.ids(NodeState::Ready);
+	assert_eq!(ready.len(), 1);
+	assert!(!old.contains(&ready[0]));
+	assert_eq!(fixture.nodes().len(), 1);
+	assert_eq!(fixture.spawned().len(), 4);
+	assert!(fixture.harness.state().backoff.is_empty());
+}
+
+#[tokio::test]
+async fn a_request_that_finds_no_node_waits_for_a_node_that_is_booting() {
+	let fixture = Fixture::new().await;
+	let first = fixture.ready().await;
+	fixture.connect_never();
+
+	// A load request's node is on its way when the first node dies.
+	fixture.load(&first).await.unwrap();
+	fixture.step().await;
+	let second = fixture.nodes()[1].id.clone();
+	fixture.advance(100);
+	fixture.exit(&first, 1);
+
+	// The request drops the dead node and waits for the one that boots. It
+	// boots no third.
+	fixture.connect_after(3);
+	fixture.scale_up().await.unwrap();
+	assert_eq!(fixture.destroyed(), [first.clone()]);
+	assert_eq!(fixture.ids(NodeState::Ready), std::slice::from_ref(&second));
+	assert_eq!(fixture.nodes().len(), 1);
+	assert_eq!(fixture.spawned(), [first, second]);
+}
+
+#[tokio::test]
+async fn a_request_that_finds_no_node_is_answered_by_any_connected_node() {
+	let fixture = Fixture::new().await;
+	let nodes = fixture.ready_nodes(2).await;
+	let lists = fixture.lists();
+
+	// The first node left. The second is connected, so the request is
+	// answered by one look and boots nothing.
+	fixture.advance(5_000);
+	fixture.exit(&nodes[0], 0);
+	fixture.scale_up().await.unwrap();
+	assert_eq!(fixture.lists(), lists + 2);
+	assert_eq!(fixture.destroyed(), std::slice::from_ref(&nodes[0]));
+	assert_eq!(
+		fixture.ids(NodeState::Ready),
+		std::slice::from_ref(&nodes[1])
+	);
+	assert_eq!(fixture.spawned().len(), 2);
+}
+
+#[tokio::test]
+async fn each_node_of_several_is_replaced_by_one_on_activate() {
+	let fixture = Fixture::new().await;
+	let old = fixture.ready_nodes(3).await;
+	fixture.connect_never();
+
+	// A second release is built and serves. One step boots three new
+	// nodes, so the actors that move have room, and the old ones stay.
+	let release = fixture.harness.deploy("b", true).await;
+	fixture.step().await;
+	let nodes = fixture.nodes();
+	assert_eq!(nodes.len(), 6);
+	let new: Vec<String> = nodes
+		.iter()
+		.filter(|node| node.generation == 2)
+		.map(|node| node.id.clone())
+		.collect();
+	assert_eq!(new.len(), 3);
+	assert!(nodes
+		.iter()
+		.filter(|node| node.generation == 2)
+		.all(|node| node.release == release && node.spawned_ms.is_some()));
+	assert_eq!(fixture.ids(NodeState::Ready), old);
+	assert!(fixture.signaled().is_empty());
+
+	// Once the new nodes are ready the old ones are told to stop.
+	fixture.connect_all();
+	fixture.advance(2_000);
+	fixture.step().await;
+	assert_eq!(fixture.ids(NodeState::Ready), new);
+	assert_eq!(fixture.ids(NodeState::Draining), old);
+	let mut signaled = fixture.signaled();
+	signaled.sort();
+	let mut expected = old.clone();
+	expected.sort();
+	assert_eq!(signaled, expected);
+	for node in &old {
+		fixture.exit(node, 143);
+	}
+	fixture.advance(2_000);
+	fixture.step().await;
+	assert_eq!(fixture.nodes().len(), 3);
+	assert_eq!(fixture.destroyed().len(), 3);
+}
+
+#[tokio::test]
+async fn a_node_that_left_by_itself_is_dropped_and_the_others_stay() {
+	let fixture = Fixture::new().await;
+	let nodes = fixture.ready_nodes(3).await;
+	let renewed = fixture.harness.state().renewed_ms;
+
+	// The second node ran no actor for its idle exit time. The others
+	// still run actors.
+	fixture.exit(&nodes[1], 0);
+	fixture
+		.harness
+		.clock
+		.store(renewed + 30_000, Ordering::SeqCst);
+	// The renewal of every lease finds it, and the next one is due.
+	assert_eq!(fixture.step().await, Some(renewed + 60_000));
+	assert_eq!(fixture.destroyed(), std::slice::from_ref(&nodes[1]));
+	assert_eq!(
+		fixture.ids(NodeState::Ready),
+		[nodes[0].clone(), nodes[2].clone()]
+	);
+	assert!(fixture.harness.state().backoff.is_empty());
+
+	// The last two leave as well, and the app is back at zero.
+	fixture.exit(&nodes[0], 0);
+	fixture.exit(&nodes[2], 0);
+	fixture.advance(30_000);
+	assert_eq!(fixture.step().await, None);
+	assert!(fixture.nodes().is_empty());
+	assert_eq!(fixture.destroyed().len(), 3);
+}
+
+#[tokio::test]
+async fn delete_destroys_every_node_of_the_app() {
+	let fixture = Fixture::new().await;
+	let nodes = fixture.ready_nodes(3).await;
+	// A fourth is still booting.
+	fixture.load(&nodes[0]).await.unwrap();
+	fixture.step().await;
+	assert_eq!(fixture.nodes().len(), 4);
+	let all = fixture.spawned();
+
+	fixture.harness.app().delete().await.unwrap();
+	let mut destroyed = fixture.destroyed();
+	destroyed.sort();
+	let mut expected = all;
+	expected.sort();
+	assert_eq!(destroyed, expected);
+	assert!(fixture.nodes().is_empty());
 }

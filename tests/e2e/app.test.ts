@@ -38,14 +38,18 @@ test("create makes a namespace and a pool that asks Services to scale up", async
 		expect(plain(await app.get())).toEqual(created);
 
 		// The Engine posts to this URL when an actor of the app finds no
-		// node, and waits this long for the answer.
+		// node, and waits this long for the answer. Experimental: it also
+		// posts when a node of the app holds this many actors.
 		const { status, body } = await engine(
 			`/pools/default?namespace=dynamic-app-${id}`,
 		);
 		expect(status).toBe(200);
 		expect(body.pool).toMatchObject({
 			drain_on_version_upgrade: true,
-			scale_up: { timeout_ms: 35_000 },
+			scale_up: {
+				timeout_ms: 35_000,
+				experimental_actors_per_node_hint: 900,
+			},
 		});
 		expect(body.pool.scale_up.url).toMatch(
 			new RegExp(
@@ -241,9 +245,11 @@ test("delete removes an app whose actors are awake", async () => {
 
 		// The Engine asks for a node again the moment the node goes, because
 		// its actors were awake. When it does depends on its timing, so the
-		// test sends the same request all through the delete.
+		// test sends the same request all through the delete. Every other
+		// one is a load request, as from the node at its actor hint, which
+		// would add a second node.
 		const { body } = await engine(`/pools/default?namespace=${namespace}`);
-		const ask = async () => {
+		const ask = async (load = false) => {
 			const response = await fetch(body.pool.scale_up.url, {
 				method: "POST",
 				headers: { "Content-Type": "application/json" },
@@ -252,6 +258,9 @@ test("delete removes an app whose actors are awake", async () => {
 					pool: "default",
 					actor_name: "counter",
 					actor_id: "none",
+					...(load
+						? { reason: "load", node: status.nodes[0].id, actor_count: 900 }
+						: {}),
 				}),
 			});
 			return response.status;
@@ -262,7 +271,7 @@ test("delete removes an app whose actors are awake", async () => {
 		let asking = true;
 		const asks = (async () => {
 			while (asking) {
-				answers.push(await ask());
+				answers.push(await ask(answers.length % 2 === 1));
 				await sleep(50);
 			}
 		})();
@@ -281,6 +290,7 @@ test("delete removes an app whose actors are awake", async () => {
 		// Requests arrived while the delete ran, and the app takes none now.
 		expect(answers.length).toBeGreaterThan(1);
 		expect(await ask()).not.toBe(200);
+		expect(await ask(true)).not.toBe(200);
 
 		// No VM is left, and none comes back.
 		await waitFor(

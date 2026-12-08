@@ -1,5 +1,6 @@
 //! The HTTP routes of Dynamic Apps: requests to an app, and the Engine's
-//! request for a node when an actor of an app finds none.
+//! request for a node when an actor of an app finds none or, experimentally,
+//! when a node of the app reaches the actor hint.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -54,8 +55,8 @@ pub(crate) trait Apps: Send + Sync + 'static {
 	/// Asks the app, as the caller that holds `token`, what runs its
 	/// active release.
 	async fn resolve(&self, app_id: &str, token: &str) -> Result<Resolved, AppsError>;
-	/// Asks the app for its node. Answers once the node has connected to
-	/// the Engine.
+	/// Asks the app for a node. Answers once one has connected to the
+	/// Engine, or at once for a load request.
 	async fn scale_up(&self, app_id: &str, input: ScaleUp) -> Result<(), AppsError>;
 }
 
@@ -431,15 +432,31 @@ struct ScaleUpQuery {
 	key: String,
 }
 
+/// What the route reads of the Engine's body. The rest names the actor,
+/// which changes nothing: every actor of an app shares the app's nodes.
+#[derive(Default, Deserialize)]
+struct ScaleUpBody {
+	/// Experimental. `load` when a node asks because it reached the pool's
+	/// actor hint. A request for an actor that found no node has none.
+	#[serde(default)]
+	reason: Option<String>,
+	/// The node that asks.
+	#[serde(default)]
+	node: Option<String>,
+}
+
 /// The Engine found no node for an actor of the app. The answer comes once
-/// the app's node has connected to the Engine, because the Engine looks for
-/// a node again as soon as it has the answer, and the actor's callers are
-/// told the pool has no node when it finds none then. The request's body
-/// names the actor, which changes nothing: the app has one node.
+/// a node of the app has connected to the Engine, because the Engine looks
+/// for a node again as soon as it has the answer, and the actor's callers
+/// are told the pool has no node when it finds none then.
+///
+/// Experimental: a load request, from a node that reached the pool's actor
+/// hint, is answered at once. The app boots one more node after the answer.
 async fn scale_up(
 	State(routes): State<Arc<Routes>>,
 	Path(app_id): Path<String>,
 	Query(query): Query<ScaleUpQuery>,
+	body: Bytes,
 ) -> Response {
 	if validate_app_id(&app_id).is_err() {
 		return refuse(StatusCode::NOT_FOUND, "app_not_found", "no such app");
@@ -450,7 +467,14 @@ async fn scale_up(
 	}
 	let started = std::time::Instant::now();
 	tracing::debug!(step = "scale_up.route_in", app_id, "cold path");
-	let input = ScaleUp { key: query.key };
+	// A body that does not parse is a request for an actor that found no node.
+	let body: ScaleUpBody = serde_json::from_slice(&body).unwrap_or_default();
+	// The app's actor logs a load request once it has checked the key.
+	let load = (body.reason.as_deref() == Some("load")).then(|| body.node.unwrap_or_default());
+	let input = ScaleUp {
+		key: query.key,
+		load,
+	};
 	let response = match routes.apps.scale_up(&app_id, input).await {
 		Ok(()) => StatusCode::OK.into_response(),
 		Err(AppsError::Refused) => refuse(StatusCode::FORBIDDEN, "forbidden", "the key is wrong"),
