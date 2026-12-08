@@ -52,8 +52,12 @@ const SCALE_UP_WAIT_MS: i64 = 30_000;
 /// whose node connects last still has time to start.
 pub(crate) const SCALE_UP_TIMEOUT_MS: u32 = 35_000;
 /// How often a scale-up request asks the Engine whether the node has
-/// connected. Nothing tells Dynamic Apps when it does.
+/// connected. Nothing tells Dynamic Apps when it does, and the actor's caller
+/// waits on the answer, so the first `FAST_CONNECT_POLL_FOR_MS` after a spawn,
+/// when a healthy node connects, are polled more often.
 const CONNECT_POLL_MS: i64 = 50;
+const FAST_CONNECT_POLL_MS: i64 = 10;
+const FAST_CONNECT_POLL_FOR_MS: i64 = 3_000;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -791,7 +795,11 @@ impl App<'_> {
 					"the node did not connect within {SCALE_UP_WAIT_MS} ms"
 				)));
 			}
-			(self.deps.pause)(CONNECT_POLL_MS).await;
+			let booting = live.iter().any(|node| {
+				node.spawned_ms
+					.is_some_and(|spawned| now - spawned < FAST_CONNECT_POLL_FOR_MS)
+			});
+			(self.deps.pause)(if booting { FAST_CONNECT_POLL_MS } else { CONNECT_POLL_MS }).await;
 		}
 	}
 

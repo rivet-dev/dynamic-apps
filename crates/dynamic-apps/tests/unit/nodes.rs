@@ -308,16 +308,16 @@ async fn a_scale_up_boots_one_node_and_answers_once_the_engine_lists_it() {
 	fixture.connect_after(3);
 	fixture.scale_up().await.unwrap();
 
-	// The Engine was asked every fifty milliseconds, and the request was
-	// answered by the first look that found the node.
+	// The Engine was asked every ten milliseconds while the node booted, and
+	// the request was answered by the first look that found the node.
 	assert_eq!(fixture.pauses(), 3);
 	assert_eq!(fixture.lists(), 4);
-	assert_eq!(fixture.now() - started, 150);
+	assert_eq!(fixture.now() - started, 30);
 	assert_eq!(fixture.spawned().len(), 1);
 	let nodes = fixture.nodes();
 	assert_eq!(nodes.len(), 1);
 	assert_eq!(nodes[0].state, NodeState::Ready);
-	assert_eq!(nodes[0].ready_ms, Some(started + 150));
+	assert_eq!(nodes[0].ready_ms, Some(started + 30));
 
 	// The boot took the VM's lease. A step renews it thirty seconds later.
 	assert_eq!(fixture.step().await, Some(started + 30_000));
@@ -845,7 +845,8 @@ async fn a_node_that_never_connects_is_destroyed_and_its_release_backs_off() {
 	assert_eq!(error_code(&error), "user.node_unavailable");
 	// The request waited thirty seconds for the node and then gave it up.
 	assert_eq!(fixture.now() - started, 30_000);
-	assert_eq!(fixture.pauses(), 600);
+	// Every 10 ms for the first 3 s of the boot, then every 50 ms.
+	assert_eq!(fixture.pauses(), 300 + 540);
 	let id = fixture.spawned().remove(0);
 	assert!(fixture.nodes().is_empty());
 	assert_eq!(fixture.destroyed(), [id]);
