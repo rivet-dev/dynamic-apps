@@ -1,7 +1,6 @@
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import {
 	createDynamicApps,
-	DynamicAppsError,
 	type LogRow,
 	type Transport,
 } from "../src/index.ts";
@@ -32,7 +31,6 @@ function stub(
 		{
 			endpoint: "http://engine.test/",
 			token: "secret",
-			servicesEndpoint: "http://services.test/",
 		},
 		transport,
 	);
@@ -187,21 +185,36 @@ test("deploy gives up after ten minutes", async () => {
 	await outcome;
 });
 
-test("fetch keeps method, path, query, headers and body", async () => {
+const ACME = {
+	id: "acme",
+	url: "https://acme.apps.test",
+	namespace: "dynamic-app2-acme",
+	pool: "default",
+	config: { env: { SECRET: "x" }, vm: { memoryMb: 512, network: "allow" } },
+};
+
+test("fetch sends the request to the app's pool as it came", async () => {
 	const seen: Array<{ url: string; init: RequestInit }> = [];
-	const { apps } = stub(undefined, async (url, init) => {
-		seen.push({ url, init });
-		return new Response("created", { status: 201, headers: { "x-app": "1" } });
-	});
+	const { apps, calls } = stub(
+		() => ACME,
+		async (url, init) => {
+			seen.push({ url, init });
+			return new Response("created", {
+				status: 201,
+				headers: { "x-app": "1" },
+			});
+		},
+	);
 
 	const response = await apps.fetch(
 		"acme",
 		new Request("https://example.com/api/items?page=2&q=a%20b", {
 			method: "POST",
 			headers: {
-				"Content-Type": "application/json",
-				Authorization: "Bearer the-users-own",
 				"X-Trace": "t1",
+				Authorization: "Bearer the-users-own",
+				"x-rivet-namespace": "another",
+				host: "another.apps.test",
 			},
 			body: JSON.stringify({ name: "x" }),
 		}),
@@ -209,33 +222,55 @@ test("fetch keeps method, path, query, headers and body", async () => {
 
 	expect(response.status).toBe(201);
 	expect(await response.text()).toBe("created");
-	expect(seen).toHaveLength(1);
-	expect(seen[0].url).toBe(
-		"http://services.test/dynamic-apps/v1/apps/acme/fetch/api/items?page=2&q=a%20b",
-	);
+	expect(seen[0].url).toBe("http://engine.test/api/items?page=2&q=a%20b");
 	expect(seen[0].init.method).toBe("POST");
 	const headers = new Headers(seen[0].init.headers);
-	expect(headers.get("content-type")).toBe("application/json");
+	expect(headers.get("x-rivet-target")).toBe("pool");
+	expect(headers.get("x-rivet-namespace")).toBe("dynamic-app2-acme");
+	expect(headers.get("x-rivet-pool")).toBe("default");
 	expect(headers.get("x-trace")).toBe("t1");
-	// The app's caller is checked before fetch; this header is the SDK's token.
-	expect(headers.get("authorization")).toBe("Bearer secret");
-	expect(new TextDecoder().decode(seen[0].init.body as ArrayBuffer)).toBe(
-		'{"name":"x"}',
-	);
+	// A visitor's `Host` would pick the app before the headers above do.
+	expect(headers.has("host")).toBe(false);
+	// The app gets the caller's own credential, and never the SDK's token.
+	expect(headers.get("authorization")).toBe("Bearer the-users-own");
+	expect(await new Response(seen[0].init.body).text()).toBe('{"name":"x"}');
 
 	await apps.fetch("acme", new Request("https://example.com/"));
-	expect(seen[1].url).toBe(
-		"http://services.test/dynamic-apps/v1/apps/acme/fetch/",
-	);
+	expect(seen[1].url).toBe("http://engine.test/");
 	expect(seen[1].init.body).toBeUndefined();
+	// Where the app is was asked once, and is asked again a minute later.
+	expect(calls).toHaveLength(1);
+	await vi.advanceTimersByTimeAsync(60_000);
+	await apps.fetch("acme", new Request("https://example.com/"));
+	expect(calls).toHaveLength(2);
 
-	const noServices = createDynamicApps(
-		{ endpoint: "http://engine.test", token: "secret" },
-		{ action: async () => ({}), fetch: async () => new Response(null) },
-	);
+	const { apps: noDomain } = stub(() => ({ ...ACME, url: null }));
 	await expect(
-		noServices.fetch("acme", new Request("https://example.com/")),
-	).rejects.toBeInstanceOf(DynamicAppsError);
+		noDomain.fetch("acme", new Request("https://example.com/")),
+	).rejects.toMatchObject({ code: "http_not_configured" });
+});
+
+test("a preview forks an app's own namespace and pool, or the one named", async () => {
+	const { apps, calls } = stub(() => ACME);
+	await apps.create("pr-1", {
+		env: { A: "1" },
+		vm: { network: "deny" },
+		experimentalForkFrom: { app: "acme" },
+	});
+	expect(calls.map((call) => [call.actor.key[0], call.action])).toEqual([
+		["acme", "get"],
+		["pr-1", "create"],
+	]);
+	// It takes the app's VM settings, and never its environment.
+	expect(calls[1].input).toEqual({
+		env: { A: "1" },
+		vm: { memoryMb: 512, network: "deny" },
+		experimentalForkFrom: { namespace: "dynamic-app2-acme", pool: "default" },
+	});
+
+	const fork = { namespace: "production", pool: "workers" };
+	await apps.create("pr-2", { experimentalForkFrom: fork });
+	expect(calls[2].input).toEqual({ experimentalForkFrom: fork });
 });
 
 test("logs follow yields rows in order and resumes from the last seq", async () => {

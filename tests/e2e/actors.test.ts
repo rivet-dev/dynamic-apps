@@ -104,11 +104,11 @@ test("an actor keeps state, sends events and runs its sleep hook across an activ
 					actor_id: "none",
 				}),
 			});
-		const taken = await ask(body.pool.scale_up.url);
+		const taken = await ask(body.pool.scale_up_experimental.url);
 		expect(taken.status).toBe(200);
 		expect(await taken.text()).toBe("");
 		for (const key of ["key=wrong", "key=", ""]) {
-			const url = body.pool.scale_up.url.replace(/key=.*/, key);
+			const url = body.pool.scale_up_experimental.url.replace(/key=.*/, key);
 			expect((await ask(url)).status).toBe(403);
 		}
 		const status = await appStatus(app);

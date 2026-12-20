@@ -27,6 +27,12 @@ export interface Stack {
 	npmOverrides: Record<string, string>;
 }
 
+/** The domain whose subdomains are the apps. */
+export const APPS_DOMAIN = "apps.localhost";
+
+/** A namespace no app made, which Services is set up to fork previews from. */
+export const PLAIN_NAMESPACE = "production";
+
 const MARKER = "DYNAMIC_APPS_E2E_STACK";
 
 export function describeStack(dir: string): Stack {
@@ -127,6 +133,7 @@ export async function startEngine(stack: Stack): Promise<void> {
 	writeFileSync(
 		config,
 		JSON.stringify({
+			pegboard: { http: { domains: [APPS_DOMAIN] } },
 			topology: {
 				datacenter_label: 1,
 				datacenters: {
@@ -200,6 +207,8 @@ export async function startServices(
 			XDG_CACHE_HOME: cache,
 			// VMs leave their temporary files here, and the stack's folder is deleted.
 			TMPDIR: tmp,
+			DYNAMIC_APPS_HTTP_URL: `http://${APPS_DOMAIN}:${stack.port}`,
+			DYNAMIC_APPS_EXPERIMENTAL_FORK_NAMESPACES: PLAIN_NAMESPACE,
 			DYNAMIC_APPS_NPM_OVERRIDES: JSON.stringify(stack.npmOverrides),
 			...env,
 		},

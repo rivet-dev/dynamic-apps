@@ -1,9 +1,9 @@
 import { createHash, createHmac } from "node:crypto";
+import { request as httpRequest } from "node:http";
+import { Readable } from "node:stream";
 import { createClient } from "rivetkit/client";
 import { inject } from "vitest";
-import type { Stack } from "./stack.ts";
-
-import { waitFor } from "./stack.ts";
+import { APPS_DOMAIN, type Stack, waitFor } from "./stack.ts";
 
 export { waitFor };
 
@@ -223,25 +223,16 @@ export function testApp(version = "v1"): Source {
 			dependencies: { rivetkit: "3.1.2" },
 		}),
 		"src/index.ts": `import { randomUUID } from "node:crypto";
-import { createServer } from "node:http";
 import { actor, setup } from "rivetkit";
-import { createClient } from "rivetkit/client";
 
 const VERSION = "__VERSION__";
-// One per process, so a test can tell two VMs apart.
-const VM = randomUUID();
+// One per process, so a test can tell two nodes apart.
+const PROCESS = randomUUID();
 
 if (VERSION === "stubborn") {
 	// Stays up whatever asks it to stop.
 	process.on("SIGTERM", () => console.log("ignoring SIGTERM"));
 	process.exit = (() => {}) as never;
-} else if (process.env.RIVET_RUN_ENVOY === "0") {
-	// The VM that serves HTTP says when it is asked to stop, and leaves a
-	// moment later so the line is out before it goes.
-	process.on("SIGTERM", () => {
-		console.log("the http vm got SIGTERM");
-		setTimeout(() => process.exit(0), 200);
-	});
 }
 
 const counter = actor({
@@ -266,64 +257,72 @@ const counter = actor({
 	},
 });
 
-export const registry = setup({ use: { counter } });
+const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+
+export const registry = setup({
+	use: { counter },
+	async fetch(request, ctx) {
+		const url = new URL(request.url);
+		const ms = Number(url.searchParams.get("ms"));
+		switch (url.pathname) {
+			case "/sse": {
+				const encoder = new TextEncoder();
+				const body = new ReadableStream<Uint8Array>({
+					async start(controller) {
+						for (let sent = 0; sent < 5; sent++) {
+							if (sent > 0) await sleep(400);
+							controller.enqueue(encoder.encode("data: " + sent + "\\n\\n"));
+						}
+						controller.close();
+					},
+				});
+				return new Response(body, {
+					headers: { "content-type": "text/event-stream" },
+				});
+			}
+			case "/count": {
+				const key = url.searchParams.get("key") ?? "http";
+				const counter = url.searchParams.has("existing")
+					? ctx.client.counter.get([key])
+					: ctx.client.counter.getOrCreate([key]);
+				return Response.json({ count: await counter.increment(1) });
+			}
+			case "/echo":
+				return Response.json(
+					{
+						method: request.method,
+						url: url.pathname + url.search,
+						headers: Object.fromEntries(request.headers),
+						body: await request.text(),
+						env: process.env.LOG_LEVEL ?? null,
+					},
+					{ status: 201, headers: { "x-app-version": VERSION } },
+				);
+			case "/upload": {
+				let bytes = 0;
+				for await (const chunk of request.body ?? []) bytes += chunk.byteLength;
+				return Response.json({ bytes });
+			}
+			case "/slow":
+				await sleep(ms);
+				return Response.json({ process: PROCESS });
+			case "/later":
+				ctx.waitUntil(
+					sleep(ms).then(() => console.log("finished later on " + PROCESS)),
+				);
+				return new Response("accepted", { status: 202 });
+			case "/node":
+				return Response.json({
+					process: PROCESS,
+					version: VERSION,
+					node: process.env.RIVET_ENVOY_KEY,
+				});
+			default:
+				return new Response("hello from " + VERSION);
+		}
+	},
+});
 registry.start();
-
-const client = createClient<typeof registry>();
-
-createServer(async (request, response) => {
-	try {
-		const url = new URL(request.url ?? "/", "http://app");
-		if (url.pathname === "/sse") {
-			response.writeHead(200, { "content-type": "text/event-stream" });
-			let sent = 0;
-			const timer = setInterval(() => {
-				response.write("data: " + sent + "\\n\\n");
-				sent += 1;
-				if (sent === 5) {
-					clearInterval(timer);
-					response.end();
-				}
-			}, 400);
-			return;
-		}
-		if (url.pathname === "/count") {
-			const key = url.searchParams.get("key") ?? "http";
-			const counter = url.searchParams.has("existing")
-				? client.counter.get([key])
-				: client.counter.getOrCreate([key]);
-			const count = await counter.increment(1);
-			response.setHeader("content-type", "application/json");
-			response.end(JSON.stringify({ count }));
-			return;
-		}
-		if (url.pathname === "/echo") {
-			const chunks: Buffer[] = [];
-			for await (const chunk of request) chunks.push(chunk);
-			response.statusCode = 201;
-			response.setHeader("content-type", "application/json");
-			response.setHeader("x-app-version", VERSION);
-			response.end(
-				JSON.stringify({
-					method: request.method,
-					url: request.url,
-					headers: request.headers,
-					body: Buffer.concat(chunks).toString(),
-					env: process.env.LOG_LEVEL ?? null,
-				}),
-			);
-			return;
-		}
-		if (url.pathname === "/vm") {
-			response.end(JSON.stringify({ vm: VM, version: VERSION }));
-			return;
-		}
-		response.end("hello from " + VERSION);
-	} catch (error) {
-		response.statusCode = 500;
-		response.end(String(error));
-	}
-}).listen(Number(process.env.PORT));
 `.replace("__VERSION__", version),
 	};
 }
@@ -390,17 +389,57 @@ export async function createApp(
 	return { id, app, namespace: `dynamic-app-${id}`, release };
 }
 
-/** Sends an HTTP request to the app through Services. */
+/**
+ * Waits until what actors answered is also saved. RivetKit saves an actor's
+ * state up to a second after it changed, and a preview copies what is saved.
+ */
+export function stateSaved(): Promise<void> {
+	return new Promise((resolve) => setTimeout(resolve, 2000));
+}
+
+/** The app's public URL, which the tests reach without DNS. */
+export function appUrl(id: string): string {
+	return `http://${id}.${APPS_DOMAIN}:${stack.port}`;
+}
+
+/**
+ * Sends an HTTP request to the app as anyone may: no token, and the app named
+ * only by its hostname. `fetch` cannot set `Host`, so this connects by hand.
+ */
 export function fetchApp(
 	id: string,
 	path: string,
-	init: RequestInit = {},
+	init: {
+		method?: string;
+		headers?: Record<string, string>;
+		body?: string;
+	} = {},
 ): Promise<Response> {
-	const headers = new Headers(init.headers);
-	headers.set("Authorization", `Bearer ${stack.token}`);
-	return fetch(`${stack.servicesUrl}/dynamic-apps/v1/apps/${id}/fetch${path}`, {
-		...init,
-		headers,
+	return new Promise((resolve, reject) => {
+		const request = httpRequest(
+			{
+				host: "127.0.0.1",
+				port: stack.port,
+				path,
+				method: init.method ?? "GET",
+				headers: { ...init.headers, host: new URL(appUrl(id)).host },
+				agent: false,
+			},
+			(message) => {
+				const headers = new Headers();
+				for (const [name, values] of Object.entries(message.headersDistinct)) {
+					for (const value of values ?? []) headers.append(name, value);
+				}
+				resolve(
+					new Response(Readable.toWeb(message) as ReadableStream, {
+						status: message.statusCode,
+						headers,
+					}),
+				);
+			},
+		);
+		request.on("error", reject);
+		request.end(init.body);
 	});
 }
 

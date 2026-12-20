@@ -1,6 +1,6 @@
 ---
 title: "Logs"
-description: "Read and follow what an app's build, nodes and HTTP server print."
+description: "Read and follow what an app's build and node print."
 ---
 
 Rivet collects what an app prints to stdout and stderr, and the output of its
@@ -12,7 +12,6 @@ import { createDynamicApps } from "@rivet-dev/dynamic-apps";
 const apps = createDynamicApps({
   endpoint: process.env.RIVET_ENDPOINT!,
   token: process.env.RIVET_TOKEN!,
-  servicesEndpoint: process.env.RIVET_SERVICES_ENDPOINT,
 });
 ```
 
@@ -32,7 +31,7 @@ The loop ends at the newest row. Each row has these fields:
 | --- | --- |
 | `seq` | The row's number. It only goes up. |
 | `tsMs` | When the line was printed, in milliseconds since 1970. |
-| `source` | `build` for a build, `node` for the app's actors, `http` for its HTTP server. |
+| `source` | `build` for a build, `node` for the app's own output. |
 | `stream` | `stdout` or `stderr`. `agentos` marks a notice from Rivet, such as dropped lines. |
 | `node` | The id of the node that printed the line, when `source` is `node`. |
 | `release` | The release that printed the line. |

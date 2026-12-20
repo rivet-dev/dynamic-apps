@@ -24,6 +24,10 @@ pub(crate) struct StubEngine {
 	/// How many more times the Engine refuses to delete a namespace, as it
 	/// does while a node of it is connected.
 	pub(crate) delete_refusals: Mutex<u32>,
+	/// The names that belong to namespaces that are gone.
+	pub(crate) taken: Mutex<Vec<String>>,
+	/// Whether the namespace has a live fork.
+	pub(crate) forked: Mutex<bool>,
 }
 
 impl StubEngine {
@@ -38,18 +42,38 @@ impl StubEngine {
 
 #[async_trait]
 impl Engine for StubEngine {
-	async fn create_namespace(&self, namespace: &str) -> Result<()> {
-		self.called(format!("create_namespace {namespace}"));
-		Ok(())
+	async fn create_namespace(
+		&self,
+		namespace: &str,
+		fork_from: Option<&str>,
+	) -> Result<NamespaceCreate> {
+		let from = fork_from.map(|from| format!(" from {from}"));
+		self.called(format!(
+			"create_namespace {namespace}{}",
+			from.unwrap_or_default()
+		));
+		Ok(
+			if self
+				.taken
+				.lock()
+				.unwrap()
+				.iter()
+				.any(|name| name == namespace)
+			{
+				NamespaceCreate::Taken
+			} else {
+				NamespaceCreate::Ready
+			},
+		)
 	}
 
-	async fn put_pool(&self, namespace: &str, pool: &PoolConfig) -> Result<()> {
-		self.called(format!("put_pool {namespace}"));
+	async fn put_pool(&self, namespace: &str, name: &str, pool: &PoolConfig) -> Result<()> {
+		self.called(format!("put_pool {namespace} {name}"));
 		self.pools.lock().unwrap().push(pool.clone());
 		Ok(())
 	}
 
-	async fn list_pool_nodes(&self, _namespace: &str) -> Result<Vec<PoolNode>> {
+	async fn list_pool_nodes(&self, _namespace: &str, _pool: &str) -> Result<Vec<PoolNode>> {
 		self.called("list_pool_nodes");
 		let listed = |keys: &Mutex<Vec<String>>, connected: bool| {
 			keys.lock()
@@ -77,6 +101,7 @@ impl Engine for StubEngine {
 	async fn get_or_create_actor(
 		&self,
 		namespace: &str,
+		_pool: &str,
 		name: &str,
 		key: &[String],
 	) -> Result<String> {
@@ -86,6 +111,15 @@ impl Engine for StubEngine {
 
 	async fn delete_namespace(&self, namespace: &str) -> Result<()> {
 		self.called(format!("delete_namespace {namespace}"));
+		if *self.forked.lock().unwrap() {
+			return Err(EngineError {
+				status: 409,
+				group: "namespace".to_owned(),
+				code: "has_forks".to_owned(),
+				message: "the namespace has live forks".to_owned(),
+			}
+			.into());
+		}
 		let mut refusals = self.delete_refusals.lock().unwrap();
 		if *refusals > 0 {
 			*refusals -= 1;
@@ -281,8 +315,9 @@ impl Harness {
 				release_url: Arc::new(|digest| Ok(format!("http://store.test/{digest}"))),
 				node_idle_exit_ms: 60_000,
 				node_replace_age_ms: crate::DEFAULT_NODE_REPLACE_AGE_MS as i64,
-				node_actor_hint: 900,
-				max_nodes: 4,
+				http: Some(AppHttp::parse("https://apps.test").unwrap()),
+				fork_namespaces: Vec::new(),
+				preview_ttl_ms: 1_000,
 				now_ms: Arc::new(move || now.load(Ordering::SeqCst)),
 				pause: Arc::new(move |ms| {
 					paused_clock.fetch_add(ms, Ordering::SeqCst);
@@ -374,62 +409,171 @@ fn env(pairs: &[(&str, &str)]) -> ConfigInput {
 	}
 }
 
-#[tokio::test]
-async fn an_actor_hint_of_zero_leaves_the_pool_without_one() {
-	let mut harness = Harness::new();
-	harness.deps.node_actor_hint = 0;
-	harness.app().create(ConfigInput::default()).await.unwrap();
-	// No node of the pool ever asks for another: the app stays on one node.
-	let pool = harness.engine.pools.lock().unwrap()[0].clone();
-	assert_eq!(pool.scale_up.experimental_actors_per_node_hint, None);
+/// What `create` takes to make a preview of this namespace.
+fn fork_of(namespace: &str, pool: Option<&str>) -> CreateInput {
+	CreateInput {
+		experimental_fork_from: Some(ForkFrom {
+			namespace: namespace.to_owned(),
+			pool: pool.map(str::to_owned),
+		}),
+		..CreateInput::default()
+	}
 }
 
 #[tokio::test]
-async fn a_changed_actor_hint_reaches_an_existing_app_at_its_next_step() {
+async fn a_changed_domain_reaches_an_existing_app_at_its_next_step() {
 	let mut harness = Harness::new();
-	harness.app().create(ConfigInput::default()).await.unwrap();
+	harness.app().create(CreateInput::default()).await.unwrap();
 	assert_eq!(harness.engine.pools.lock().unwrap().len(), 1);
 	// A step with the settings the pool was put with puts nothing.
 	harness.app().step().await;
 	assert_eq!(harness.engine.pools.lock().unwrap().len(), 1);
 
-	// Services starts again with another hint. The app's next step puts the
-	// pool again, once.
-	harness.deps.node_actor_hint = 100;
+	// Services starts again with another domain. The app's next step puts
+	// the pool again, once.
+	harness.deps.http = Some(AppHttp::parse("https://other.test").unwrap());
 	harness.app().step().await;
 	harness.app().step().await;
 	let pools = harness.engine.pools.lock().unwrap().clone();
 	assert_eq!(pools.len(), 2);
-	assert_eq!(
-		pools[1].scale_up.experimental_actors_per_node_hint,
-		Some(100)
-	);
+	assert_eq!(pools[1].hostnames, Some(vec!["acme.other.test".to_owned()]));
 	assert_eq!(harness.state().pool.as_ref(), Some(&pools[1]));
 
-	// An app whose pool an older build put, without the hint, gets it too.
-	harness.store.change(&mut |state| state.pool = None);
-	harness.app().step().await;
-	let pools = harness.engine.pools.lock().unwrap().clone();
-	assert_eq!(pools.len(), 3);
-	assert_eq!(pools[2], pools[1]);
-
 	// An app that is being deleted is left alone.
-	harness.deps.node_actor_hint = 0;
+	harness.deps.http = None;
 	harness.store.change(&mut |state| state.deleting = true);
 	harness.app().step().await;
-	assert_eq!(harness.engine.pools.lock().unwrap().len(), 3);
+	assert_eq!(harness.engine.pools.lock().unwrap().len(), 2);
+}
+
+#[tokio::test]
+async fn without_a_domain_an_app_has_no_url_and_its_pool_no_hostname() {
+	let mut harness = Harness::new();
+	harness.deps.http = None;
+	let app = harness.app().create(CreateInput::default()).await.unwrap();
+	assert_eq!(app.url, None);
+	assert_eq!(harness.engine.pools.lock().unwrap()[0].hostnames, None);
+}
+
+#[tokio::test]
+async fn an_id_whose_app_was_deleted_gets_the_next_namespace() {
+	let harness = Harness::new();
+	*harness.engine.taken.lock().unwrap() = vec![
+		"dynamic-app-acme".to_owned(),
+		"dynamic-app2-acme".to_owned(),
+	];
+	let app = harness.app().create(CreateInput::default()).await.unwrap();
+	assert_eq!(app.namespace, "dynamic-app3-acme");
+	assert_eq!(app.url.as_deref(), Some("https://acme.apps.test"));
+	harness.app().delete().await.unwrap();
+	assert_eq!(
+		harness.engine.calls().last().unwrap(),
+		"delete_namespace dynamic-app3-acme"
+	);
+}
+
+#[tokio::test]
+async fn a_preview_forks_only_what_it_may() {
+	let mut harness = Harness::new();
+	harness.deps.fork_namespaces = vec!["production".to_owned()];
+	// Services' token reaches every namespace. Its callers do not.
+	for namespace in ["default", "production-2", "dynamic-app", "dynamic-apps-x"] {
+		let error = harness
+			.app()
+			.create(fork_of(namespace, None))
+			.await
+			.unwrap_err();
+		assert_eq!(error_code(&error), "user.fork_not_allowed", "{namespace}");
+	}
+	assert!(harness.engine.calls().is_empty());
+
+	let app = harness
+		.app()
+		.create(fork_of("production", Some("workers")))
+		.await
+		.unwrap();
+	assert_eq!(
+		harness.engine.calls(),
+		[
+			"create_namespace dynamic-app-acme from production",
+			"put_pool dynamic-app-acme workers"
+		]
+	);
+	// The forked actors stay in their pool, so the app's nodes are of it.
+	assert_eq!(app.pool, "workers");
+	let preview = app.experimental_preview.unwrap();
+	assert_eq!(preview.forked_from, "production");
+	assert_eq!(preview.expires_at, 1_000_000 + 1_000);
+
+	// A preview of another app needs no setting.
+	let harness = Harness::new();
+	let app = harness
+		.app()
+		.create(fork_of("dynamic-app2-shop", None))
+		.await
+		.unwrap();
+	assert_eq!(app.pool, "default");
+}
+
+#[tokio::test]
+async fn a_deploy_moves_the_end_of_a_preview_and_only_of_a_preview() {
+	let harness = Harness::new();
+	harness
+		.app()
+		.create(fork_of("dynamic-app-shop", None))
+		.await
+		.unwrap();
+	assert!(!harness.state().expired(1_000_999));
+	assert!(harness.state().expired(1_001_000));
+	harness.clock.store(1_000_500, Ordering::SeqCst);
+	harness.deploy("a", true).await;
+	assert!(!harness.state().expired(1_001_000));
+	assert!(harness.state().expired(1_001_500));
+
+	let harness = Harness::new();
+	harness.app().create(CreateInput::default()).await.unwrap();
+	harness.deploy("a", true).await;
+	assert_eq!(harness.state().expires_at_ms, None);
+	assert!(!harness.state().expired(i64::MAX));
+}
+
+#[tokio::test]
+async fn an_app_with_previews_is_not_deleted_and_keeps_running() {
+	let harness = Harness::new();
+	harness.app().create(CreateInput::default()).await.unwrap();
+	harness.deploy("a", true).await;
+	let before = harness.state();
+
+	*harness.engine.forked.lock().unwrap() = true;
+	let error = harness.app().delete().await.unwrap_err();
+	assert_eq!(error_code(&error), "user.app_has_previews");
+	// Nothing was stopped or removed.
+	assert_eq!(harness.state(), before);
+	assert!(harness.vms.calls().is_empty());
+	assert!(!harness
+		.releases
+		.calls()
+		.iter()
+		.any(|call| call.starts_with("destroy")));
+
+	*harness.engine.forked.lock().unwrap() = false;
+	harness.app().delete().await.unwrap();
 }
 
 #[tokio::test]
 async fn create_refuses_reserved_env_keys() {
 	let harness = Harness::new();
-	for key in ["RIVET_TOKEN", "RIVETKIT_RUNTIME", "PORT", "NODE_ENV"] {
-		let error = harness.app().create(env(&[(key, "x")])).await.unwrap_err();
+	for key in ["RIVET_TOKEN", "RIVETKIT_RUNTIME", "NODE_ENV"] {
+		let error = harness
+			.app()
+			.create(created_with(env(&[(key, "x")])))
+			.await
+			.unwrap_err();
 		assert_eq!(error_code(&error), "user.reserved_env_key", "{key}");
 	}
 	let error = harness
 		.app()
-		.create(env(&[("A-B", "x")]))
+		.create(created_with(env(&[("A-B", "x")])))
 		.await
 		.unwrap_err();
 	assert_eq!(error_code(&error), "user.invalid_env");
@@ -442,7 +586,7 @@ async fn create_refuses_reserved_env_keys() {
 
 	let app = harness
 		.app()
-		.create(env(&[("LOG_LEVEL", "info")]))
+		.create(created_with(env(&[("LOG_LEVEL", "info")])))
 		.await
 		.unwrap();
 	assert_eq!(app.id, "acme");
@@ -454,7 +598,7 @@ async fn create_refuses_reserved_env_keys() {
 		harness.engine.calls(),
 		[
 			"create_namespace dynamic-app-acme",
-			"put_pool dynamic-app-acme"
+			"put_pool dynamic-app-acme default"
 		]
 	);
 	let pool = harness.engine.pools.lock().unwrap()[0].clone();
@@ -462,8 +606,9 @@ async fn create_refuses_reserved_env_keys() {
 	// Longer than a scale-up request waits for its node, shorter than an
 	// actor's caller waits.
 	assert_eq!(pool.scale_up.timeout_ms, 35_000);
-	// A node that holds this many actors asks for another node.
-	assert_eq!(pool.scale_up.experimental_actors_per_node_hint, Some(900));
+	assert_eq!(pool.hostnames, Some(vec!["acme.apps.test".to_owned()]));
+	assert_eq!(app.url.as_deref(), Some("https://acme.apps.test"));
+	assert_eq!(app.namespace, "dynamic-app-acme");
 	let key = harness.state().scale_up_key;
 	assert_eq!(key.len(), 64);
 	assert_eq!(
@@ -474,41 +619,53 @@ async fn create_refuses_reserved_env_keys() {
 	// An update is held to the same rule, and an app is made once.
 	let error = harness
 		.app()
-		.update(env(&[("PORT", "1")]))
+		.update(env(&[("NODE_ENV", "x")]))
 		.await
 		.unwrap_err();
 	assert_eq!(error_code(&error), "user.reserved_env_key");
 	let error = harness
 		.app()
-		.create(ConfigInput::default())
+		.create(CreateInput::default())
 		.await
 		.unwrap_err();
 	assert_eq!(error_code(&error), "user.app_exists");
+}
+
+fn created_with(config: ConfigInput) -> CreateInput {
+	CreateInput {
+		env: config.env,
+		vm: config.vm,
+		experimental_fork_from: None,
+	}
 }
 
 #[tokio::test]
 async fn config_values_are_bounded() {
 	let harness = Harness::new();
 	for memory_mb in [8, 4096] {
-		let input = ConfigInput {
+		let input = CreateInput {
 			vm: Some(VmInput {
 				memory_mb: Some(memory_mb),
 				network: None,
 			}),
-			..ConfigInput::default()
+			..CreateInput::default()
 		};
 		let error = harness.app().create(input).await.unwrap_err();
 		assert_eq!(error_code(&error), "user.invalid_config");
 	}
 	let big = "x".repeat(MAX_ENV_BYTES);
-	let error = harness.app().create(env(&[("A", &big)])).await.unwrap_err();
+	let error = harness
+		.app()
+		.create(created_with(env(&[("A", &big)])))
+		.await
+		.unwrap_err();
 	assert_eq!(error_code(&error), "user.env_too_large");
 }
 
 #[tokio::test]
 async fn a_failed_build_leaves_the_active_release_alone() {
 	let harness = Harness::new();
-	harness.app().create(ConfigInput::default()).await.unwrap();
+	harness.app().create(CreateInput::default()).await.unwrap();
 	let good = harness.deploy("good", true).await;
 	let before = harness.state();
 	assert_eq!(before.active_release.as_deref(), Some(good.as_str()));
@@ -539,7 +696,7 @@ async fn a_failed_build_leaves_the_active_release_alone() {
 #[tokio::test]
 async fn a_lost_build_notice_is_found_by_asking() {
 	let harness = Harness::new();
-	harness.app().create(ConfigInput::default()).await.unwrap();
+	harness.app().create(CreateInput::default()).await.unwrap();
 	let view = harness.app().deploy(source("a")).await.unwrap();
 	// The build ends, and the release's notice never arrives.
 	harness.releases.set(
@@ -563,7 +720,7 @@ async fn a_lost_build_notice_is_found_by_asking() {
 #[tokio::test]
 async fn the_twenty_first_release_drops_the_oldest_inactive_one() {
 	let harness = Harness::new();
-	harness.app().create(ConfigInput::default()).await.unwrap();
+	harness.app().create(CreateInput::default()).await.unwrap();
 	let mut ids = Vec::new();
 	for index in 0..MAX_RELEASES {
 		ids.push(harness.deploy(&format!("r{index}"), true).await);
@@ -593,7 +750,7 @@ async fn the_twenty_first_release_drops_the_oldest_inactive_one() {
 #[tokio::test]
 async fn activate_raises_the_generation_even_for_an_older_release() {
 	let harness = Harness::new();
-	harness.app().create(ConfigInput::default()).await.unwrap();
+	harness.app().create(CreateInput::default()).await.unwrap();
 	let first = harness.deploy("first", true).await;
 	let second = harness.deploy("second", true).await;
 	assert_eq!(harness.state().generation, 2);
@@ -625,7 +782,7 @@ async fn activate_raises_the_generation_even_for_an_older_release() {
 #[tokio::test]
 async fn promotion_adopts_the_digest_without_a_build() {
 	let harness = Harness::new();
-	harness.app().create(ConfigInput::default()).await.unwrap();
+	harness.app().create(CreateInput::default()).await.unwrap();
 	harness.releases.set(
 		"acme-staging",
 		"0123456789abcdef",
@@ -658,9 +815,7 @@ async fn promotion_adopts_the_digest_without_a_build() {
 		harness.releases.calls(),
 		["adopt acme 0123456789abcdef sha256:staging"]
 	);
-	let resolved = harness.app().resolve().unwrap();
-	assert_eq!(resolved.digest, "sha256:staging");
-	assert_eq!(resolved.generation, 1);
+	assert_eq!(harness.state().generation, 1);
 
 	let error = harness
 		.app()
@@ -681,7 +836,7 @@ async fn promotion_adopts_the_digest_without_a_build() {
 #[tokio::test]
 async fn a_changed_env_or_vm_swaps_the_node_and_leaves_the_pool() {
 	let harness = Harness::new();
-	harness.app().create(ConfigInput::default()).await.unwrap();
+	harness.app().create(CreateInput::default()).await.unwrap();
 	harness.deploy("a", true).await;
 	assert_eq!(harness.state().generation, 1);
 
@@ -712,7 +867,7 @@ async fn a_changed_env_or_vm_swaps_the_node_and_leaves_the_pool() {
 #[tokio::test]
 async fn an_actor_token_grants_the_gateway_of_one_actor() {
 	let harness = Harness::new();
-	harness.app().create(ConfigInput::default()).await.unwrap();
+	harness.app().create(CreateInput::default()).await.unwrap();
 	let input = |ttl_seconds| ActorTokenInput {
 		actor: ActorRef {
 			name: "chat".to_owned(),
@@ -755,34 +910,25 @@ async fn an_actor_token_grants_the_gateway_of_one_actor() {
 }
 
 #[tokio::test]
-async fn status_and_resolve_follow_the_active_release() {
+async fn status_follows_the_active_release() {
 	let harness = Harness::new();
 	harness
 		.app()
-		.create(env(&[("LOG_LEVEL", "info")]))
+		.create(created_with(env(&[("LOG_LEVEL", "info")])))
 		.await
 		.unwrap();
 	assert_eq!(harness.app().status().await.unwrap().state, "empty");
-	assert_eq!(
-		error_code(&harness.app().resolve().unwrap_err()),
-		"user.no_active_release"
-	);
 
 	let id = harness.deploy("a", true).await;
 	let status = harness.app().status().await.unwrap();
 	assert_eq!(status.state, "idle");
 	assert_eq!(status.active_release.as_deref(), Some(id.as_str()));
-	let resolved = harness.app().resolve().unwrap();
-	assert_eq!(resolved.release, id);
-	assert_eq!(resolved.digest, "sha256:a");
-	assert_eq!(resolved.entry, "dist/main.mjs");
-	assert_eq!(resolved.env["LOG_LEVEL"], "info");
 }
 
 #[tokio::test]
 async fn delete_removes_the_releases_and_the_namespace() {
 	let harness = Harness::new();
-	harness.app().create(ConfigInput::default()).await.unwrap();
+	harness.app().create(CreateInput::default()).await.unwrap();
 	let id = harness.deploy("a", true).await;
 
 	harness.app().delete().await.unwrap();
@@ -803,16 +949,16 @@ async fn delete_removes_the_releases_and_the_namespace() {
 #[tokio::test]
 async fn a_delete_that_failed_is_finished_by_calling_it_again() {
 	let harness = Harness::new();
-	harness.app().create(ConfigInput::default()).await.unwrap();
+	harness.app().create(CreateInput::default()).await.unwrap();
 	let id = harness.deploy("a", true).await;
 
-	*harness.engine.delete_refusals.lock().unwrap() = 1;
+	// Asked once before the app is stopped, and once after.
+	*harness.engine.delete_refusals.lock().unwrap() = 2;
 	assert!(harness.app().delete().await.is_err());
 	// The app is neither there nor gone, and only `delete` takes it further.
 	assert!(harness.state().deleting);
 	for error in [
 		harness.app().get().unwrap_err(),
-		harness.app().resolve().unwrap_err(),
 		harness.app().status().await.unwrap_err(),
 		harness
 			.app()
@@ -826,7 +972,7 @@ async fn a_delete_that_failed_is_finished_by_calling_it_again() {
 	}
 	let error = harness
 		.app()
-		.create(ConfigInput::default())
+		.create(CreateInput::default())
 		.await
 		.unwrap_err();
 	assert_eq!(error_code(&error), "user.app_exists");
@@ -852,7 +998,11 @@ fn actions_decode_from_the_arguments_clients_send() {
 
 	// An empty config is not an empty `env`: an update with it changes nothing.
 	let create: Create = decode(json!([{}]));
-	assert_eq!(create.0, ConfigInput::default());
+	assert_eq!(create.0, CreateInput::default());
+	let create: Create = decode(json!([{
+		"experimentalForkFrom": { "namespace": "production", "pool": "workers" },
+	}]));
+	assert_eq!(create.0, fork_of("production", Some("workers")));
 	let update: Update = decode(json!([{ "env": { "A": "1" } }]));
 	assert_eq!(update.0.env.unwrap()["A"], "1");
 	let update: Update = decode(json!([{

@@ -16,10 +16,14 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 
 use crate::engine::{
-	is_engine_error, Engine, Grant, GrantTarget, PoolConfig, ScaleUpConfig, TokenRequest,
+	is_engine_error, Engine, EngineError, Grant, GrantTarget, NamespaceCreate, PoolConfig,
+	ScaleUpConfig, TokenRequest,
 };
 use crate::error::user_error;
-use crate::names::{namespace, validate_app_id, LOGS_ACTOR, RELEASE_ACTOR};
+use crate::names::{
+	is_app_namespace, namespace, numbered_namespace, validate_app_id, AppHttp, LOGS_ACTOR,
+	MAX_NAMESPACE_NUMBER, POOL, RELEASE_ACTOR,
+};
 use crate::nodes::{vm_key, Backoff, Node, NodeExited, NodeState, ScaleUp, SCALE_UP_TIMEOUT_MS};
 use crate::release::{
 	compute_release_id, source_bytes, validate_source, FileContent, Release, SourceFiles,
@@ -37,6 +41,8 @@ const MAX_MEMORY_MB: u32 = 2048;
 /// How often and how long `delete` waits for the app's nodes to leave.
 const DELETE_ATTEMPTS: u32 = 10;
 const DELETE_RETRY: Duration = Duration::from_secs(2);
+/// How long after a preview failed to delete itself it tries again.
+const EXPIRE_RETRY_MS: i64 = 3_600_000;
 
 /// Whether an app's code may open connections out of its VM.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -94,6 +100,32 @@ pub struct VmInput {
 	pub network: Option<Network>,
 }
 
+/// What `create` takes: a config, and for a preview what to fork.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct CreateInput {
+	#[serde(default)]
+	pub env: Option<BTreeMap<String, String>>,
+	#[serde(default)]
+	pub vm: Option<VmInput>,
+	/// Experimental. Makes the app a preview: its namespace starts as a copy
+	/// of this one, with the same actors and their data.
+	#[serde(default)]
+	pub experimental_fork_from: Option<ForkFrom>,
+}
+
+/// Experimental. The namespace a preview is forked from.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ForkFrom {
+	/// Another app's namespace, or one that Services' config allows.
+	pub namespace: String,
+	/// The pool the namespace's actors use. A forked actor stays in the pool
+	/// it was made in, so the preview's nodes must be of that pool.
+	#[serde(default)]
+	pub pool: Option<String>,
+}
+
 impl AppConfig {
 	/// This config with `input` laid over it, checked.
 	fn merged(&self, input: ConfigInput) -> Result<Self> {
@@ -112,7 +144,7 @@ impl AppConfig {
 		let mut env_bytes = 0;
 		for (key, value) in &self.env {
 			// These names carry what Dynamic Apps and RivetKit tell the app.
-			if key.starts_with("RIVET") || key == "PORT" || key == "NODE_ENV" {
+			if key.starts_with("RIVET") || key == "NODE_ENV" {
 				return Err(user_error(
 					"reserved_env_key",
 					format!("env key {key} is reserved"),
@@ -188,6 +220,19 @@ pub struct AppState {
 	/// it was kept, which gets its pool put again at its next step.
 	#[serde(default)]
 	pub pool: Option<PoolConfig>,
+	/// The app's namespace. Unset means the first one of its ID, as in an app
+	/// made before IDs could be used again.
+	#[serde(default)]
+	pub namespace: Option<String>,
+	/// The name of the app's pool. Unset means `POOL`.
+	#[serde(default)]
+	pub pool_name: Option<String>,
+	/// Experimental. The namespace a preview was forked from.
+	#[serde(default)]
+	pub forked_from: Option<String>,
+	/// Experimental. When a preview deletes itself. Each deploy moves it.
+	#[serde(default)]
+	pub expires_at_ms: Option<i64>,
 }
 
 impl AppState {
@@ -196,6 +241,11 @@ impl AppState {
 			.iter()
 			.find(|record| record.id == id)
 			.map(|record| &record.release)
+	}
+
+	/// Experimental. Whether this is a preview past its end.
+	fn expired(&self, now: i64) -> bool {
+		self.expires_at_ms.is_some_and(|at| at <= now)
 	}
 
 	/// Makes `id` the release that serves. The nodes are replaced even when
@@ -229,6 +279,22 @@ pub struct AppView {
 	pub active_release: Option<String>,
 	pub generation: u64,
 	pub created_at: i64,
+	/// Where the app answers HTTP. `None` when Services has no domain for apps.
+	pub url: Option<String>,
+	/// The namespace and the pool of the app's actors.
+	pub namespace: String,
+	pub pool: String,
+	/// Experimental. Set for a preview.
+	#[serde(skip_serializing_if = "Option::is_none")]
+	pub experimental_preview: Option<PreviewView>,
+}
+
+/// Experimental. What a preview was forked from, and when it deletes itself.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PreviewView {
+	pub forked_from: String,
+	pub expires_at: i64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -295,18 +361,6 @@ pub struct StatusView {
 	pub active_release: Option<String>,
 	pub generation: u64,
 	pub nodes: Vec<NodeView>,
-}
-
-/// What it takes to run the app's active release in a VM.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct Resolved {
-	pub release: String,
-	pub digest: String,
-	pub entry: String,
-	pub env: BTreeMap<String, String>,
-	pub vm: VmConfig,
-	pub generation: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -448,10 +502,12 @@ pub(crate) struct Deps {
 	pub(crate) node_idle_exit_ms: u64,
 	/// How old a node gets before another node replaces it.
 	pub(crate) node_replace_age_ms: i64,
-	/// Experimental. The actors at which a node asks for another, or 0.
-	pub(crate) node_actor_hint: u32,
-	/// Experimental. The most nodes an app gets under load.
-	pub(crate) max_nodes: u32,
+	/// Where apps answer HTTP.
+	pub(crate) http: Option<AppHttp>,
+	/// Experimental. The namespaces a preview may fork beside those of apps.
+	pub(crate) fork_namespaces: Vec<String>,
+	/// Experimental. How long a preview lasts after its last deploy.
+	pub(crate) preview_ttl_ms: i64,
 	pub(crate) now_ms: Arc<dyn Fn() -> i64 + Send + Sync>,
 	pub(crate) pause: Pause,
 }
@@ -513,7 +569,17 @@ impl App<'_> {
 	}
 
 	pub(crate) fn namespace(&self) -> String {
-		namespace(self.app_id)
+		self.store
+			.get()
+			.namespace
+			.unwrap_or_else(|| namespace(self.app_id))
+	}
+
+	pub(crate) fn pool_name(&self) -> String {
+		self.store
+			.get()
+			.pool_name
+			.unwrap_or_else(|| POOL.to_owned())
 	}
 
 	/// Changes the state and returns what `change` returns.
@@ -560,6 +626,15 @@ impl App<'_> {
 			active_release: state.active_release.clone(),
 			generation: state.generation,
 			created_at: state.created_at_ms.unwrap_or_default(),
+			url: self.deps.http.as_ref().map(|http| http.url(self.app_id)),
+			namespace: self.namespace(),
+			pool: self.pool_name(),
+			experimental_preview: state.forked_from.clone().zip(state.expires_at_ms).map(
+				|(forked_from, expires_at)| PreviewView {
+					forked_from,
+					expires_at,
+				},
+			),
 		}
 	}
 
@@ -583,13 +658,66 @@ impl App<'_> {
 					state.scale_up_key
 				),
 				timeout_ms: SCALE_UP_TIMEOUT_MS,
-				experimental_actors_per_node_hint: Some(self.deps.node_actor_hint)
-					.filter(|hint| *hint > 0),
 			},
+			hostnames: self
+				.deps
+				.http
+				.as_ref()
+				.map(|http| vec![http.hostname(self.app_id)]),
 		}
 	}
 
-	pub(crate) async fn create(&self, input: ConfigInput) -> Result<AppView> {
+	/// Whether a preview may be forked from this namespace. Services holds a
+	/// token for every namespace of the cluster, so what its callers may copy
+	/// is decided here: the namespaces of apps, and those its config lists.
+	fn may_fork(&self, fork: &ForkFrom) -> Result<()> {
+		let listed = self.deps.fork_namespaces.contains(&fork.namespace);
+		if listed || is_app_namespace(&fork.namespace) {
+			return Ok(());
+		}
+		Err(user_error(
+			"fork_not_allowed",
+			format!(
+				"namespace {} may not be forked; add it to DYNAMIC_APPS_EXPERIMENTAL_FORK_NAMESPACES in Rivet Services",
+				fork.namespace
+			),
+		))
+	}
+
+	/// Creates the app's namespace and returns its name. The Engine never
+	/// gives a name out twice, so an ID that had an app before gets the next
+	/// number.
+	async fn create_namespace(&self, fork: Option<&ForkFrom>) -> Result<String> {
+		let parent = fork.map(|fork| fork.namespace.as_str());
+		for number in 1..=MAX_NAMESPACE_NUMBER {
+			let name = numbered_namespace(self.app_id, number);
+			match self.deps.engine.create_namespace(&name, parent).await {
+				Ok(NamespaceCreate::Ready) => return Ok(name),
+				Ok(NamespaceCreate::Taken) => {}
+				// The Engine says why it does not fork the namespace.
+				Err(error) if fork.is_some() => {
+					let refused = error
+						.downcast_ref::<EngineError>()
+						.filter(|error| error.group == "namespace" && error.status < 500)
+						.map(|refused| refused.message.clone());
+					return Err(match refused {
+						Some(message) => user_error("fork_refused", message),
+						None => error,
+					});
+				}
+				Err(error) => return Err(error),
+			}
+		}
+		Err(user_error(
+			"app_id_taken",
+			format!(
+				"app id {} belonged to {MAX_NAMESPACE_NUMBER} apps that were deleted; use another",
+				self.app_id
+			),
+		))
+	}
+
+	pub(crate) async fn create(&self, input: CreateInput) -> Result<AppView> {
 		let _change = self.change.lock().await;
 		validate_app_id(self.app_id)?;
 		let mut state = self.store.get();
@@ -599,7 +727,15 @@ impl App<'_> {
 				format!("app {} already exists", self.app_id),
 			));
 		}
-		state.config = AppConfig::default().merged(input)?;
+		let CreateInput {
+			env,
+			vm,
+			experimental_fork_from: fork,
+		} = input;
+		state.config = AppConfig::default().merged(ConfigInput { env, vm })?;
+		if let Some(fork) = &fork {
+			self.may_fork(fork)?;
+		}
 		// Kept across a failed attempt, so the pool's URL never changes.
 		if state.scale_up_key.is_empty() {
 			state.scale_up_key = random_key()?;
@@ -610,30 +746,42 @@ impl App<'_> {
 			state.scale_up_key = key;
 		});
 
-		let namespace = self.namespace();
-		self.deps.engine.create_namespace(&namespace).await?;
+		let namespace = self.create_namespace(fork.as_ref()).await?;
+		let pool_name = fork.as_ref().and_then(|fork| fork.pool.clone());
 		let pool = self.pool_config(&state);
-		if let Err(error) = self.deps.engine.put_pool(&namespace, &pool).await {
-			// The Engine keeps the name of a namespace it removed.
-			if is_engine_error(&error, "namespace", "archived") {
+		let put = self
+			.deps
+			.engine
+			.put_pool(&namespace, pool_name.as_deref().unwrap_or(POOL), &pool)
+			.await;
+		if let Err(error) = put {
+			if is_engine_error(&error, "pool", "hostname_taken") {
 				return Err(user_error(
-					"app_id_taken",
-					format!("app id {} belonged to an app that was deleted", self.app_id),
+					"hostname_taken",
+					format!(
+						"the hostname of app {} belongs to another pool",
+						self.app_id
+					),
 				));
 			}
 			return Err(error);
 		}
 		let now = self.now();
+		let expires_at_ms = fork.as_ref().map(|_| now + self.deps.preview_ttl_ms);
 		let state = self.change_state(|state| {
 			state.created_at_ms = Some(now);
 			state.pool = Some(pool);
+			state.namespace = Some(namespace);
+			state.pool_name = pool_name;
+			state.forked_from = fork.map(|fork| fork.namespace);
+			state.expires_at_ms = expires_at_ms;
 			state.clone()
 		});
 		Ok(self.view(&state))
 	}
 
 	/// Puts the app's pool again when it differs from what was last put, as
-	/// after Services started with another actor hint or URL. An app whose
+	/// after Services started with another URL or domain. An app whose
 	/// pool was put by an older build is put once. A put that fails is tried
 	/// again at the next step.
 	pub(crate) async fn converge_pool(&self) {
@@ -645,11 +793,15 @@ impl App<'_> {
 		if state.pool.as_ref() == Some(&pool) {
 			return;
 		}
-		match self.deps.engine.put_pool(&self.namespace(), &pool).await {
+		let put = self
+			.deps
+			.engine
+			.put_pool(&self.namespace(), &self.pool_name(), &pool)
+			.await;
+		match put {
 			Ok(()) => {
 				tracing::info!(
 					app_id = self.app_id,
-					hint = ?pool.scale_up.experimental_actors_per_node_hint,
 					"put the app's pool again with the current settings"
 				);
 				self.change_state(|state| state.pool = Some(pool));
@@ -686,16 +838,32 @@ impl App<'_> {
 
 	/// Stops the app's nodes and removes everything Dynamic Apps keeps for
 	/// it. The actor destroys itself afterwards. A delete that failed part
-	/// way is finished by calling it again.
+	/// way is finished by calling it again. An app whose namespace has
+	/// previews is refused and keeps running.
 	pub(crate) async fn delete(&self) -> Result<()> {
 		let _change = self.change.lock().await;
-		self.existing()?;
+		let again = self.existing()?.deleting;
 		// The actors of a node that goes are awake, so the Engine asks for a
 		// node again at once. From here on that boots nothing.
 		self.change_state(|state| state.deleting = true);
 		// A step that is booting a node ends first, so that its VM is in the
 		// state. A later step does nothing.
 		drop(self.stepping.lock().await);
+		// The Engine looks for forks before it looks for nodes, so asking
+		// first finds a preview while the app is still whole.
+		let first = self.deps.engine.delete_namespace(&self.namespace()).await;
+		if let Err(error) = &first {
+			if is_engine_error(error, "namespace", "has_forks") {
+				self.change_state(|state| state.deleting = again);
+				return Err(user_error(
+					"app_has_previews",
+					format!(
+						"app {} has previews, which read its data; delete them first",
+						self.app_id
+					),
+				));
+			}
+		}
 		// The nodes stay in the state until the namespace is gone, so a
 		// second call destroys again a VM that the first one left.
 		let state = self.store.get();
@@ -714,7 +882,7 @@ impl App<'_> {
 		} else {
 			DELETE_ATTEMPTS
 		};
-		loop {
+		while first.is_err() {
 			match self.deps.engine.delete_namespace(&self.namespace()).await {
 				Ok(()) => break,
 				Err(error) if attempts > 1 => {
@@ -729,7 +897,19 @@ impl App<'_> {
 		Ok(())
 	}
 
+	/// Deploys a release. A preview lasts its whole time again after it.
 	pub(crate) async fn deploy(&self, input: Deploy) -> Result<ReleaseView> {
+		let release = self.deploy_release(input).await?;
+		let expires_at_ms = self.now() + self.deps.preview_ttl_ms;
+		self.change_state(|state| {
+			if state.forked_from.is_some() {
+				state.expires_at_ms = Some(expires_at_ms);
+			}
+		});
+		Ok(release)
+	}
+
+	async fn deploy_release(&self, input: Deploy) -> Result<ReleaseView> {
 		match (input.source, input.from) {
 			(Some(source), None) => self.deploy_source(source).await,
 			(None, Some(from)) => self.promote(from).await,
@@ -899,7 +1079,12 @@ impl App<'_> {
 		let actor_id = self
 			.deps
 			.engine
-			.get_or_create_actor(&namespace, &input.actor.name, &input.actor.key)
+			.get_or_create_actor(
+				&namespace,
+				&self.pool_name(),
+				&input.actor.name,
+				&input.actor.key,
+			)
 			.await?;
 		let token = self
 			.deps
@@ -949,27 +1134,6 @@ impl App<'_> {
 					age_ms: now - node.born_ms,
 				})
 				.collect(),
-		})
-	}
-
-	pub(crate) fn resolve(&self) -> Result<Resolved> {
-		let state = self.created()?;
-		let Some(id) = state.active_release.clone() else {
-			return Err(user_error(
-				"no_active_release",
-				format!("app {} has no active release", self.app_id),
-			));
-		};
-		let Some(Release::Built { digest, entry, .. }) = state.release(&id) else {
-			return Err(anyhow!("the active release {id} is not built"));
-		};
-		Ok(Resolved {
-			digest: digest.clone(),
-			entry: entry.clone(),
-			release: id,
-			env: state.config.env,
-			vm: state.config.vm,
-			generation: state.generation,
 		})
 	}
 }
@@ -1033,8 +1197,9 @@ impl Parts {
 				release_url: shared.store.url_fn(),
 				node_idle_exit_ms: shared.config.node_idle_exit_ms,
 				node_replace_age_ms: shared.config.node_replace_age_ms as i64,
-				node_actor_hint: shared.config.experimental_node_actor_hint,
-				max_nodes: shared.config.experimental_max_nodes,
+				http: shared.config.http.clone(),
+				fork_namespaces: shared.config.experimental_fork_namespaces.clone(),
+				preview_ttl_ms: shared.config.experimental_preview_ttl_ms as i64,
 				now_ms: Arc::new(now_ms),
 				pause: Arc::new(|ms| {
 					Box::pin(tokio::time::sleep(Duration::from_millis(ms.max(0) as u64)))
@@ -1071,7 +1236,7 @@ where
 /// Makes the app: its namespace and its pool.
 #[derive(Debug, Default, Serialize, Deserialize)]
 #[serde(transparent)]
-pub struct Create(#[serde(deserialize_with = "from_object")] pub ConfigInput);
+pub struct Create(#[serde(deserialize_with = "from_object")] pub CreateInput);
 
 impl Action for Create {
 	type Output = AppView;
@@ -1144,14 +1309,14 @@ impl Action for Status {
 	const NAME: &'static str = "status";
 }
 
-/// For the fetch route: what runs the app's active release.
+/// Experimental. Scheduled for when a preview ends.
 #[derive(Debug, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct Resolve {}
+pub struct Expire {}
 
-impl Action for Resolve {
-	type Output = Resolved;
-	const NAME: &'static str = "resolve";
+impl Action for Expire {
+	type Output = ();
+	const NAME: &'static str = "expire";
 }
 
 /// From a release actor: its build ended.
@@ -1200,7 +1365,7 @@ impl Actor for AppActor {
 		Activate,
 		ActorTokenInput,
 		Status,
-		Resolve,
+		Expire,
 		ReleaseBuilt,
 		ScaleUp,
 		NodeExited,
@@ -1250,6 +1415,44 @@ impl AppActor {
 		}
 	}
 
+	/// Experimental. Schedules the end of a preview.
+	async fn schedule_expiry(&self, ctx: &Ctx<Self>) {
+		let Some(at) = ctx.state().expires_at_ms else {
+			return;
+		};
+		if let Err(error) = ctx.schedule().at(at, Expire::NAME, &[]).await {
+			tracing::warn!(?error, "the preview's end was not scheduled");
+		}
+	}
+
+	/// Deletes the app, its logs and this actor.
+	async fn remove(self: &Arc<Self>, ctx: &Ctx<Self>) -> Result<()> {
+		let parts = Parts::new(ctx)?;
+		if let Err(error) = parts.app(self).delete().await {
+			// An app that was refused keeps running, and its nodes keep
+			// their leases. One that is part way deleted steps nothing.
+			self.step_soon(ctx);
+			return Err(error);
+		}
+		// The app's logs go with it: their rows now, and their actor once
+		// the app's VMs have printed their last lines.
+		let logs = ctx.client().and_then(|client| {
+			client.get(
+				LOGS_ACTOR,
+				vec![parts.app_id.clone()],
+				GetOptions::default(),
+			)
+		});
+		let destroyed = match logs {
+			Ok(logs) => logs.action("destroy", vec![json!({})]).await.map(|_| ()),
+			Err(error) => Err(error),
+		};
+		if let Err(error) = destroyed {
+			tracing::debug!(?error, "the app's logs were not destroyed");
+		}
+		ctx.destroy()
+	}
+
 	/// Starts a step that outlives the action that caused it.
 	fn step_soon(self: &Arc<Self>, ctx: &Ctx<Self>) {
 		let (actor, task_ctx) = (self.clone(), ctx.clone());
@@ -1267,7 +1470,11 @@ impl Handles<Create> for AppActor {
 
 	fn handle(self: Arc<Self>, ctx: Ctx<Self>, action: Create) -> Self::Future {
 		// A new app has no node, so there is no node work to step.
-		Box::pin(async move { Parts::new(&ctx)?.app(&self).create(action.0).await })
+		Box::pin(async move {
+			let app = Parts::new(&ctx)?.app(&self).create(action.0).await?;
+			self.schedule_expiry(&ctx).await;
+			Ok(app)
+		})
 	}
 }
 
@@ -1295,27 +1502,7 @@ impl Handles<Delete> for AppActor {
 	type Future = BoxFuture<()>;
 
 	fn handle(self: Arc<Self>, ctx: Ctx<Self>, _action: Delete) -> Self::Future {
-		Box::pin(async move {
-			let parts = Parts::new(&ctx)?;
-			parts.app(&self).delete().await?;
-			// The app's logs go with it: their rows now, and their actor
-			// once the app's VMs have printed their last lines.
-			let logs = ctx.client().and_then(|client| {
-				client.get(
-					LOGS_ACTOR,
-					vec![parts.app_id.clone()],
-					GetOptions::default(),
-				)
-			});
-			let destroyed = match logs {
-				Ok(logs) => logs.action("destroy", vec![json!({})]).await.map(|_| ()),
-				Err(error) => Err(error),
-			};
-			if let Err(error) = destroyed {
-				tracing::debug!(?error, "the app's logs were not destroyed");
-			}
-			ctx.destroy()
-		})
+		Box::pin(async move { self.remove(&ctx).await })
 	}
 }
 
@@ -1325,6 +1512,7 @@ impl Handles<Deploy> for AppActor {
 	fn handle(self: Arc<Self>, ctx: Ctx<Self>, action: Deploy) -> Self::Future {
 		Box::pin(async move {
 			let release = Parts::new(&ctx)?.app(&self).deploy(action).await?;
+			self.schedule_expiry(&ctx).await;
 			self.step_soon(&ctx);
 			Ok(release)
 		})
@@ -1367,11 +1555,25 @@ impl Handles<Status> for AppActor {
 	}
 }
 
-impl Handles<Resolve> for AppActor {
-	type Future = BoxFuture<Resolved>;
+impl Handles<Expire> for AppActor {
+	type Future = BoxFuture<()>;
 
-	fn handle(self: Arc<Self>, ctx: Ctx<Self>, _action: Resolve) -> Self::Future {
-		Box::pin(async move { Parts::new(&ctx)?.app(&self).resolve() })
+	fn handle(self: Arc<Self>, ctx: Ctx<Self>, _action: Expire) -> Self::Future {
+		Box::pin(async move {
+			// A deploy since this was scheduled moved the end, and scheduled
+			// another of these for it.
+			if !ctx.state().expired(now_ms()) {
+				return Ok(());
+			}
+			tracing::info!(key = ?ctx.key(), "a preview reached its end; deleting it");
+			if let Err(error) = self.remove(&ctx).await {
+				tracing::warn!(?error, "an ended preview was not deleted");
+				ctx.schedule()
+					.at(now_ms() + EXPIRE_RETRY_MS, Expire::NAME, &[])
+					.await?;
+			}
+			Ok(())
+		})
 	}
 }
 
@@ -1396,10 +1598,9 @@ impl Handles<ScaleUp> for AppActor {
 	fn handle(self: Arc<Self>, ctx: Ctx<Self>, action: ScaleUp) -> Self::Future {
 		Box::pin(async move {
 			// The Engine gets its answer once the node has connected, so the
-			// actor that waits finds it. A load request is answered at once.
+			// actor or the HTTP request that waits finds it.
 			let scaled = Parts::new(&ctx)?.app(&self).scale_up(action).await;
-			// The node's lease is renewed from here on, whatever the answer,
-			// and a node that a load request added is booted.
+			// The node's lease is renewed from here on, whatever the answer.
 			self.step_soon(&ctx);
 			scaled
 		})

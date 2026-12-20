@@ -1,11 +1,10 @@
 ---
 title: "HTTP"
-description: "Send HTTP requests to an app from your server with apps.fetch."
+description: "Answer HTTP with a fetch function, on the app's public URL or through your own server."
 ---
 
-`apps.fetch(id, request)` sends a `Request` to an app and returns the app's
-`Response`. Call it from your server, after you have checked who is asking.
-Apps have no public URL of their own.
+An app answers HTTP with the `fetch` function it passes to `setup`, as in the
+[Quickstart](/dynamic-apps/docs/quickstart). Each app has a public URL.
 
 ```ts
 import { createDynamicApps } from "@rivet-dev/dynamic-apps";
@@ -13,14 +12,33 @@ import { createDynamicApps } from "@rivet-dev/dynamic-apps";
 const apps = createDynamicApps({
   endpoint: process.env.RIVET_ENDPOINT!,
   token: process.env.RIVET_TOKEN!,
-  servicesEndpoint: process.env.RIVET_SERVICES_ENDPOINT,
 });
+
+const { url } = await apps.get("my-app");
+console.log(url); // https://my-app.example.app
 ```
 
-## Guard, then forward
+**Anyone can call this URL.** Rivet does not check who is asking, so an app
+that is not public must check it in its `fetch`. Standard features of the web
+platform work: streamed bodies, server-sent events and
+[WebSockets](https://rivet.dev/docs/http-handlers#websockets).
 
-Your server decides who may reach which app. This handler serves an app under
-`/apps/my-app/` and tells the app who the user is in a header.
+## Write the handler
+
+`fetch` takes a `Request` and returns a `Response`. Its second argument has a
+`client` for the app's actors, and `waitUntil` for work that goes on after the
+response. A [Hono](https://hono.dev) app works as it is: pass
+`setup({ use, fetch: app.fetch })`. A server that listens on a port, such as
+Express, does not work.
+
+`fetch` and the actors run on the app's node, which stops when the app is
+idle. Keep state in actors and not in memory.
+
+## Call an app from your server
+
+`apps.fetch(id, request)` sends a `Request` to an app and returns its
+`Response`, with no DNS lookup of the app's domain. Use it to serve an app
+under a path of your own site:
 
 ```ts
 async function handle(request: Request): Promise<Response> {
@@ -44,40 +62,32 @@ const response = await handle(
 console.log(response.status, await response.text()); // 200 visit 1
 ```
 
-The app gets the request's method, path, query, headers and body. Two headers
-are not passed on: `Host`, and `Authorization`, which carries your Rivet token
-on the way. Send the user's identity in a header of your own.
+The app's own URL stays open to everyone, so this check does not protect the
+app by itself. An app that trusts a header such as `x-user-id` must also check
+that your server sent it, for example with a signature.
 
-The response streams, so server-sent events work.
-
-## What the app does
-
-The app starts an HTTP server on the port in `PORT`, as in the
-[Quickstart](/dynamic-apps/docs/quickstart). Any Node.js HTTP server or
-framework works.
-
-Rivet runs the server in a VM that is separate from the app's actors and
-starts it on the first request. The VM is stopped when it is idle and each
-release has its own, so keep nothing in memory between requests. Put state in
-an actor and call it from the handler, as the `/visits` route of the
-Quickstart app does.
+The app gets the request's method, path, query, headers and body, except
+`Host`.
 
 ## Errors Rivet returns
 
-When the app answers, you get the app's status code. Rivet itself answers with
-a JSON body of `code` and `message` in these cases:
+When the app answers, you get the app's status code. Rivet itself answers in
+these cases:
 
 | Status | Meaning |
 | --- | --- |
-| 401 | The token is missing or wrong. |
-| 404 | The app does not exist or has no active release. |
-| 413 | The request body is over 512 KiB. |
-| 502 | The app did not start or did not answer. |
+| 404 | No app has this URL, or the app has no `fetch`. |
+| 500 | The app's `fetch` threw an error. |
+| 503 | The app was deleted, has no active release, or its node did not start. |
+| 504 | The app did not start its response within 60 seconds. |
+
+`apps.fetch` throws a `DynamicAppsError` with the code `app_not_found` when
+there is no such app:
 
 ```ts
-const missing = await apps.fetch(
-  "my-app-that-does-not-exist",
-  new Request("https://example.com/"),
-);
-console.log(missing.status); // 404
+try {
+  await apps.fetch("no-such-app", new Request("https://example.com/"));
+} catch (error) {
+  console.log((error as { code: string }).code); // app_not_found
+}
 ```

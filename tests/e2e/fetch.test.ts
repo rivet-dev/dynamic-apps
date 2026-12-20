@@ -1,25 +1,48 @@
+import { createDynamicApps } from "@rivet-dev/dynamic-apps";
 import { expect, test } from "vitest";
 import {
+	appClient,
 	appStatus,
+	appUrl,
 	cleanUp,
 	createApp,
+	engine,
 	fetchApp,
+	plain,
+	poolNodes,
 	SEED_APP,
 	seed,
+	seedFiles,
+	services,
 	stack,
+	unique,
+	vanillaApp,
 	waitFor,
 } from "./helpers.ts";
 
-test("fetch returns the app's response with no node running", async () => {
+const apps = createDynamicApps({
+	endpoint: stack.endpoint,
+	token: stack.token,
+});
+
+test("a request with no token boots a cold app's node and gets its answer", async () => {
 	const { id, app } = await createApp({ env: { LOG_LEVEL: "debug" } });
 	try {
+		expect(plain(await app.get()).url).toBe(appUrl(id));
+		expect(await appStatus(app)).toMatchObject({ state: "idle", nodes: [] });
 		const hello = await fetchApp(id, "/");
 		expect(hello.status).toBe(200);
 		expect(await hello.text()).toBe("hello from v1");
+		const { nodes } = await appStatus(app);
+		expect(nodes).toHaveLength(1);
 
 		const echoed = await fetchApp(id, "/echo?page=2&q=a%20b", {
 			method: "POST",
-			headers: { "Content-Type": "text/plain", "X-Trace": "t-1" },
+			headers: {
+				"Content-Type": "text/plain",
+				"X-Trace": "t-1",
+				Authorization: "Bearer a-user-session",
+			},
 			body: "a body",
 		});
 		// The app's status and headers come back.
@@ -33,24 +56,27 @@ test("fetch returns the app's response with no node running", async () => {
 			env: "debug",
 		});
 		expect(echo.headers["x-trace"]).toBe("t-1");
-		expect(echo.headers["content-type"]).toBe("text/plain");
-		// The token that reached Rivet does not reach the app's code.
-		expect(echo.headers.authorization).toBeUndefined();
+		// The caller's own credential reaches the app. A Rivet token does not.
+		expect(echo.headers.authorization).toBe("Bearer a-user-session");
+		const token = `Bearer ${stack.token}`;
+		const withToken: any = await (
+			await fetchApp(id, "/echo", { headers: { Authorization: token } })
+		).json();
+		expect(withToken.headers.authorization).toBeUndefined();
+		expect(JSON.stringify(withToken)).not.toContain(stack.token);
 
-		// HTTP runs on a VM of the Services process, not on a node.
-		expect(await appStatus(app)).toMatchObject({ state: "idle", nodes: [] });
+		// HTTP and the actors share the one node.
+		const node: any = await (await fetchApp(id, "/node")).json();
+		expect(node.node).toBe(nodes[0].id);
+		const counter = appClient(`dynamic-app-${id}`).counter.getOrCreate(["a"]);
+		expect((await counter.info()).node).toBe(nodes[0].id);
 
-		const route = `${stack.servicesUrl}/dynamic-apps/v1/apps/${id}/fetch/`;
-		expect((await fetch(route)).status).toBe(401);
-		expect(
-			(await fetch(route, { headers: { Authorization: "Bearer wrong" } }))
-				.status,
-		).toBe(401);
-		const big = await fetchApp(id, "/echo", {
+		// A body larger than the old route took.
+		const big = await fetchApp(id, "/upload", {
 			method: "POST",
-			body: "x".repeat(512 * 1024 + 1),
+			body: "x".repeat(3 * 1024 * 1024),
 		});
-		expect(big.status).toBe(413);
+		expect(await big.json()).toEqual({ bytes: 3 * 1024 * 1024 });
 	} finally {
 		await cleanUp(() => app.delete());
 	}
@@ -59,7 +85,7 @@ test("fetch returns the app's response with no node running", async () => {
 test("an SSE response streams", async () => {
 	const { id, app } = await createApp();
 	try {
-		// The VM is up before the clock starts.
+		// The node is up before the clock starts.
 		expect((await fetchApp(id, "/")).status).toBe(200);
 		const response = await fetchApp(id, "/sse");
 		expect(response.status).toBe(200);
@@ -88,74 +114,201 @@ test("an SSE response streams", async () => {
 test("a handler that calls an actor gets an answer", async () => {
 	const { id, app } = await createApp();
 	try {
-		// The handler's call boots the app's first node.
+		// One request boots the node, and its handler creates an actor there.
 		const first = await fetchApp(id, "/count?key=visits");
-		expect({ status: first.status, body: await first.text() }).toEqual({
+		expect({ status: first.status, body: await first.json() }).toEqual({
 			status: 200,
-			body: '{"count":1}',
+			body: { count: 1 },
 		});
 		// It also reaches an actor that exists by its key.
 		const second = await fetchApp(id, "/count?key=visits&existing=1");
-		expect(await second.text()).toBe('{"count":2}');
+		expect(await second.json()).toEqual({ count: 2 });
 		const missing = await fetchApp(id, "/count?key=nobody&existing=1");
 		expect(missing.status).toBe(500);
-		const status = await appStatus(app);
-		expect(status.nodes).toHaveLength(1);
+		expect((await appStatus(app)).nodes).toHaveLength(1);
 	} finally {
 		await cleanUp(() => app.delete());
 	}
 });
 
-test("activate changes what fetch serves within ten seconds", async () => {
-	const { id, app, release } = await createApp();
+test("the SDK's fetch reaches the app it names, whatever host the request came with", async () => {
+	const [one, two] = await Promise.all([
+		createApp({ env: { LOG_LEVEL: "one" } }),
+		createApp({ env: { LOG_LEVEL: "two" } }),
+	]);
 	try {
-		expect(await (await fetchApp(id, "/")).text()).toBe("hello from v1");
-		const second = await seed("v2");
-		const deployed = await app.deploy({
-			from: { app: SEED_APP, release: second },
+		// As a server passes a visitor's request on: with its `Host`, which a
+		// visitor can set to the other app's.
+		const visitor = new Request(`${appUrl(one.id)}/echo`, {
+			headers: { host: new URL(appUrl(two.id)).host },
 		});
-		expect(deployed.status).toBe("active");
-		const started = Date.now();
-		await waitFor(
-			"fetch to serve the new release",
-			30_000,
-			async () => (await (await fetchApp(id, "/")).text()) === "hello from v2",
-			250,
-		);
-		expect(Date.now() - started).toBeLessThan(10_000);
-
-		// Rolling back serves the first release again.
-		await app.activate({ id: release });
-		await waitFor(
-			"fetch to serve the first release",
-			30_000,
-			async () => (await (await fetchApp(id, "/")).text()) === "hello from v1",
-			250,
-		);
-	} finally {
-		await cleanUp(() => app.delete());
-	}
-});
-
-test("two apps never share a vm", async () => {
-	const [one, two] = await Promise.all([createApp(), createApp()]);
-	try {
-		const vm = async (id: string): Promise<string> => {
-			const body: any = await (await fetchApp(id, "/vm")).json();
-			return body.vm;
-		};
-		const first = await vm(one.id);
-		// The same release and the same config, and still another VM.
-		expect(one.release).toBe(two.release);
-		expect(await vm(two.id)).not.toBe(first);
-		// An app's requests share its VM.
-		expect(await vm(one.id)).toBe(first);
-		// A missing app and an app with no release serve nothing.
-		expect((await fetchApp("no-such-app", "/")).status).toBe(404);
+		const echo: any = await (await apps.fetch(one.id, visitor)).json();
+		expect(echo.env).toBe("one");
 	} finally {
 		await cleanUp(
 			() => one.app.delete(),
 			() => two.app.delete(),
 		);
 	}
+});
+
+test("activate changes what serves without a failed request", async () => {
+	const { id, app, release } = await createApp();
+	try {
+		expect(await (await fetchApp(id, "/")).text()).toBe("hello from v1");
+		const second = await seed("v2");
+		let asking = true;
+		const failed: string[] = [];
+		const served = new Set<string>();
+		const asks = (async () => {
+			while (asking) {
+				const response = await fetchApp(id, "/");
+				const text = await response.text();
+				if (response.status !== 200) failed.push(`${response.status} ${text}`);
+				else served.add(text);
+			}
+		})();
+		try {
+			await app.deploy({ from: { app: SEED_APP, release: second } });
+			await waitFor("the new release to serve", 60_000, () =>
+				served.has("hello from v2"),
+			);
+			// Rolling back serves the first release again.
+			served.clear();
+			await app.activate({ id: release });
+			await waitFor(
+				"the first release to serve",
+				60_000,
+				async () =>
+					(await (await fetchApp(id, "/")).text()) === "hello from v1",
+			);
+		} finally {
+			asking = false;
+			await asks;
+		}
+		expect(failed).toEqual([]);
+	} finally {
+		await cleanUp(() => app.delete());
+	}
+});
+
+test("an app without a fetch handler, with no release or with no name answers 404", async () => {
+	const release = await seedFiles(vanillaApp());
+	const actorsOnly = await createApp();
+	const empty = services["dynamicApps.app"].getOrCreate([unique("e2e")]);
+	try {
+		await empty.create({});
+		await actorsOnly.app.deploy({ from: { app: SEED_APP, release } });
+		const none = await fetchApp(actorsOnly.id, "/");
+		expect({ status: none.status, body: await none.text() }).toMatchObject({
+			status: 404,
+			body: expect.stringContaining("no_handler"),
+		});
+		// An app nobody deployed to has nothing to boot, and says so at once.
+		const started = Date.now();
+		const id = plain(await empty.get()).id;
+		expect((await fetchApp(id, "/")).status).toBe(503);
+		expect(Date.now() - started).toBeLessThan(10_000);
+		expect((await fetchApp("no-such-app", "/")).status).toBe(404);
+	} finally {
+		await cleanUp(
+			() => actorsOnly.app.delete(),
+			() => empty.delete(),
+		);
+	}
+});
+
+test("a node stays for its requests, and leaves a minute after the last", async () => {
+	const { id, app, namespace } = await createApp();
+	try {
+		const process = async (path = "/node"): Promise<string> =>
+			((await (await fetchApp(id, path)).json()) as any).process;
+		const first = await process();
+		// No actor ever runs here. Requests hold the node on their own, each
+		// well inside the idle minute, for longer than it.
+		const started = Date.now();
+		while (Date.now() - started < 80_000) {
+			await new Promise((resolve) => setTimeout(resolve, 20_000));
+			expect(await process()).toBe(first);
+		}
+		// One request that takes 50 s and then work that goes on for 75 s
+		// after its answer, with nothing else asked of the node meanwhile.
+		expect(await process("/slow?ms=50000")).toBe(first);
+		expect((await fetchApp(id, "/later?ms=75000")).status).toBe(202);
+		const logs = services["dynamicApps.logs"].getOrCreate([id]);
+		await waitFor(
+			"the work after the response to finish",
+			100_000,
+			async () => {
+				const { rows } = plain(await logs.read({ afterSeq: 0 }));
+				return rows.some(
+					(row: any) => row.message === `finished later on ${first}`,
+				);
+			},
+			1000,
+		);
+		// Then nothing holds it, and it leaves by itself.
+		await waitFor(
+			"the node to leave",
+			150_000,
+			async () =>
+				(await appStatus(app)).nodes.length === 0 &&
+				(await poolNodes(namespace)).length === 0,
+			2000,
+		);
+		// The next request boots another.
+		expect(await process()).not.toBe(first);
+	} finally {
+		await cleanUp(() => app.delete());
+	}
+}, 600_000);
+
+test("requests that arrive as a node leaves are all answered", async () => {
+	// The same race every minute of an app's life: asks land in the second
+	// around the idle exit, spread out, over several exits.
+	const fixtures = await Promise.all(
+		Array.from({ length: 6 }, () => createApp()),
+	);
+	try {
+		const bad = (
+			await Promise.all(
+				fixtures.map(async ({ id }, index) => {
+					expect((await fetchApp(id, "/")).status).toBe(200);
+					// 59.4 s to 60.9 s after the request that armed the timer.
+					await new Promise((resolve) =>
+						setTimeout(resolve, 59_400 + index * 300),
+					);
+					const burst = await Promise.all(
+						Array.from({ length: 5 }, async (_, nth) => {
+							await new Promise((resolve) => setTimeout(resolve, nth * 60));
+							const response = await fetchApp(id, "/");
+							return `${response.status} ${await response.text()}`;
+						}),
+					);
+					return burst.filter((answer) => answer !== "200 hello from v1");
+				}),
+			)
+		).flat();
+		expect(bad).toEqual([]);
+	} finally {
+		await cleanUp(
+			...fixtures.map(
+				({ app }) =>
+					() =>
+						app.delete(),
+			),
+		);
+	}
+});
+
+test("the app's pool holds the hostname, and a deleted app serves nothing", async () => {
+	const { id, app, namespace } = await createApp();
+	const { body } = await engine(`/pools/default?namespace=${namespace}`);
+	expect(body.pool.hostnames).toEqual([new URL(appUrl(id)).hostname]);
+	expect((await fetchApp(id, "/")).status).toBe(200);
+	await app.delete();
+	// The Engine keeps the hostname on the removed namespace's pool until an
+	// app takes it again, so this is a 503 and not a 404.
+	expect([404, 503]).toContain((await fetchApp(id, "/")).status);
+	expect(await poolNodes(namespace)).toEqual([]);
 });

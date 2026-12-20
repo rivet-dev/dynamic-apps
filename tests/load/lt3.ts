@@ -1,6 +1,5 @@
 // LT3: a log flood against the agentOS rate limit. The app writes 200-byte
-// lines at 10 MiB per second for 60 s, once from a stateless VM (an HTTP
-// route) and once from a node (an actor action), with a probe calling a
+// lines at 10 MiB per second for 60 s from its node, with a probe calling a
 // trivial route 20 times per second throughout.
 import {
 	type Context,
@@ -29,27 +28,20 @@ const MAX_ROWS = 10_000;
 const MAX_BYTES = 8 * 1024 * 1024;
 const HOST_WARNING = "log output is over 65536 bytes per second";
 
-export type Where = "stateless" | "node";
-
-export function run(ctx: Context, where: Where): Promise<RunResult> {
+export function run(ctx: Context): Promise<RunResult> {
 	// The flood actor stays awake for the whole run.
 	return withApp(ctx, { env: { LOAD_SLEEP_MS: "600000" } }, (app) =>
-		flood(ctx, app, where),
+		flood(ctx, app),
 	);
 }
 
-async function flood(
-	ctx: Context,
-	app: string,
-	where: Where,
-): Promise<RunResult> {
-	const source = where === "stateless" ? "http" : "node";
+async function flood(ctx: Context, app: string): Promise<RunResult> {
 	const actor: any = (ctx.apps.client(app) as any).counter.getOrCreate([
 		"flood",
 	]);
-	// Both VMs are up before the baseline: the probe's stateless VM, and the node.
+	// The node is up before the baseline, with the flood's actor awake.
 	await (await fetchApp(ctx, app, "/")).arrayBuffer();
-	if (where === "node") await actor.increment();
+	await actor.increment();
 	await sleep(5000);
 
 	// Rows stored before the flood are not the flood's.
@@ -82,7 +74,7 @@ async function flood(
 			// A row trimmed from the window before it was read leaves a gap.
 			counts.seqGaps += row.seq - previous - 1;
 			previous = row.seq;
-			if (row.source !== source) continue;
+			if (row.source !== "node") continue;
 			const message = row.message;
 			if (row.stream === "agentos") {
 				const dropped = /^(\d+) lines were dropped$/.exec(message);
@@ -130,23 +122,14 @@ async function flood(
 
 	const hostLogFrom = readLog(ctx.stack, "services").length;
 	const before = usage(ctx.stack);
-	const query = `seconds=${SECONDS}&bytesPerSecond=${FLOOD_BYTES_PER_SECOND}`;
-	if (where === "stateless") {
-		await (await fetchApp(ctx, app, `/flood?${query}`)).arrayBuffer();
-	} else {
-		await actor.flood(SECONDS, FLOOD_BYTES_PER_SECOND);
-	}
-	const status = async (): Promise<any> =>
-		where === "stateless"
-			? (await fetchApp(ctx, app, "/flood-status")).json()
-			: actor.floodStatus();
+	await actor.flood(SECONDS, FLOOD_BYTES_PER_SECOND);
 	let peakMb = before.totalMb;
 	const done = await waitFor(
 		"the flood to end",
 		(SECONDS + 120) * 1000,
 		async () => {
 			peakMb = Math.max(peakMb, usage(ctx.stack).totalMb);
-			const flood = await status();
+			const flood = await actor.floodStatus();
 			return !flood.running && flood.endedMs > 0 && flood;
 		},
 		1000,
@@ -193,7 +176,6 @@ async function flood(
 	const growthMb = round(settled.totalMb - before.totalMb);
 
 	const numbers = {
-		where,
 		floodSeconds: round(floodSeconds, 2),
 		linesWritten: written,
 		mibPerSecondWritten: round(

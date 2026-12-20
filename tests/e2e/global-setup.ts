@@ -33,7 +33,7 @@ export default async function setup(project: TestProject) {
 		killStack(stack.port);
 		closeTarballs();
 		// The logs outlive the stack's folder, for a failed run.
-		const logs = join(import.meta.dirname, ".logs");
+		const logs = join(import.meta.dirname, ".logs", String(stack.port));
 		mkdirSync(logs, { recursive: true });
 		for (const name of ["engine.log", "services.log"]) {
 			try {

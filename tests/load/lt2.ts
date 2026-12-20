@@ -1,5 +1,5 @@
-// LT2: sustained HTTP through stateless VMs. 200 requests per second for five
-// minutes through `apps.fetch`, after one request that boots the VM.
+// LT2: sustained HTTP to one app. 200 requests per second for five minutes
+// through `apps.fetch`, after one request that boots the app's node.
 import {
 	type Context,
 	check,
@@ -23,7 +23,7 @@ export function run(ctx: Context): Promise<RunResult> {
 }
 
 async function sustain(ctx: Context, app: string): Promise<RunResult> {
-	// The cold request boots the app's stateless VM. It is the warm-up.
+	// The cold request boots the app's node. It is the warm-up.
 	const coldStarted = performance.now();
 	const cold = await fetchApp(ctx, app, "/");
 	await cold.arrayBuffer();
@@ -134,7 +134,7 @@ async function sustain(ctx: Context, app: string): Promise<RunResult> {
 			p50Ms: p50,
 			p95Ms: p95,
 			p99Ms: p99,
-			maxMs: round(Math.max(...firstByte)),
+			maxMs: round(percentile(firstByte, 100)),
 		},
 		wholeResponse: {
 			p50Ms: round(percentile(whole, 50)),
@@ -145,7 +145,7 @@ async function sustain(ctx: Context, app: string): Promise<RunResult> {
 		statuses,
 		errorRate: round((total - ok) / total, 5),
 		wrongBody,
-		statelessVms: vms.size,
+		processes: vms.size,
 		nodesRunning: status.nodes.length,
 		nodesInPool: nodes.length,
 		memoryByMinute: memory,
@@ -155,10 +155,10 @@ async function sustain(ctx: Context, app: string): Promise<RunResult> {
 	const checks = [
 		check("0 non-200 responses", ok === total, JSON.stringify(statuses)),
 		check("every body is 1 KiB", wrongBody === 0, `${wrongBody} wrong`),
-		check("exactly 1 stateless VM", vms.size === 1, `${vms.size}`),
+		check("one process answered all", vms.size === 1, `${vms.size}`),
 		check(
-			"0 nodes",
-			status.nodes.length === 0 && nodes.length === 0,
+			"1 node",
+			status.nodes.length === 1 && nodes.length === 1,
 			`${status.nodes.length} in the app, ${nodes.length} in the pool`,
 		),
 		check(

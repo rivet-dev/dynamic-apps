@@ -1,11 +1,10 @@
 // The app every load test deploys: a vanilla RivetKit app with one actor and
-// an HTTP server. It counts the actors awake in its process and can flood its
+// a fetch handler. It counts the actors awake in its process and can flood its
 // own output.
 
 export type Source = Record<string, string>;
 
 const INDEX = `import { randomUUID } from "node:crypto";
-import { createServer } from "node:http";
 import { actor, setup } from "rivetkit";
 
 // One per process, so a test can tell two VMs apart.
@@ -94,54 +93,13 @@ const counter = actor({
 	},
 });
 
-export const registry = setup({ use: { counter } });
-registry.start();
-
-createServer((request, response) => {
-	const url = new URL(request.url ?? "/", "http://app");
-	if (url.pathname === "/flood") {
-		startFlood(
-			Number(url.searchParams.get("seconds")),
-			Number(url.searchParams.get("bytesPerSecond")),
-		);
-		response.end("started");
-		return;
-	}
-	if (url.pathname === "/flood-status") {
-		response.setHeader("content-type", "application/json");
-		response.end(JSON.stringify(flood));
-		return;
-	}
-	response.setHeader("x-vm", VM);
-	response.end(BODY);
-}).listen(Number(process.env.PORT));
-`;
-
-// An HTTP server and nothing else, to tell RivetKit's share of a number from
-// agentOS's. DYNAMIC_APPS_LOAD_APP=plain selects it; it has no actors.
-const PLAIN = `import { randomUUID } from "node:crypto";
-import { createServer } from "node:http";
-
-const VM = randomUUID();
-const BODY = "x".repeat(1024);
-
-createServer((request, response) => {
-	response.setHeader("x-vm", VM);
-	response.end(BODY);
-}).listen(Number(process.env.PORT));
+setup({
+	use: { counter },
+	fetch: () => new Response(BODY, { headers: { "x-vm": VM } }),
+}).start();
 `;
 
 export function loadApp(): Source {
-	if (process.env.DYNAMIC_APPS_LOAD_APP === "plain") {
-		return {
-			"package.json": JSON.stringify({
-				name: "load-app-plain",
-				private: true,
-				type: "module",
-			}),
-			"src/index.ts": PLAIN,
-		};
-	}
 	return {
 		"package.json": JSON.stringify({
 			name: "load-app",

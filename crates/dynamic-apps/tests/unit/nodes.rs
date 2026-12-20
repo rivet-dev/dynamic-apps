@@ -7,7 +7,7 @@ use futures_util::future::join_all;
 
 use super::*;
 use crate::app::tests::{error_code, Harness, StubEngine, StubVms, VmCall};
-use crate::app::{ConfigInput, Store};
+use crate::app::{ConfigInput, CreateInput, Store};
 
 const REPLACE_AGE_MS: i64 = crate::DEFAULT_NODE_REPLACE_AGE_MS as i64;
 
@@ -95,9 +95,9 @@ impl Fixture {
 		}));
 		harness
 			.app()
-			.create(ConfigInput {
+			.create(CreateInput {
 				env: Some([("LOG_LEVEL".to_owned(), "info".to_owned())].into()),
-				..ConfigInput::default()
+				..CreateInput::default()
 			})
 			.await
 			.unwrap();
@@ -116,7 +116,6 @@ impl Fixture {
 	fn request(&self) -> ScaleUp {
 		ScaleUp {
 			key: self.harness.state().scale_up_key,
-			load: None,
 		}
 	}
 
@@ -196,22 +195,22 @@ impl Fixture {
 		ready[0].clone()
 	}
 
-	/// The node reached the pool's actor hint and asks for another node.
-	async fn load(&self, sender: &str) -> Result<()> {
-		let request = ScaleUp {
-			load: Some(sender.to_owned()),
-			..self.request()
-		};
-		self.harness.app().scale_up(request).await
+	/// Adds a node beside the app's node. Nothing in the service does, but
+	/// the node code holds for any number, as while nodes are replaced.
+	fn add_node(&self) {
+		let now = self.now();
+		self.harness
+			.store
+			.change(&mut |state| state.add_node(now, None));
 	}
 
 	/// Brings the app to this many ready nodes: the first by a request that
-	/// found no node, each further one by a load request of the first.
+	/// found no node, each further one added beside it.
 	async fn ready_nodes(&self, count: usize) -> Vec<String> {
-		let first = self.ready().await;
+		self.ready().await;
 		for _ in 1..count {
-			self.load(&first).await.unwrap();
-			// The step after the request boots the node, and the node's
+			self.add_node();
+			// The next step boots the node, and the node's
 			// first check finds it connected.
 			self.step().await;
 			self.connect_all();
@@ -285,10 +284,7 @@ async fn a_wrong_key_is_refused() {
 		let error = fixture
 			.harness
 			.app()
-			.scale_up(ScaleUp {
-				key: wrong,
-				load: None,
-			})
+			.scale_up(ScaleUp { key: wrong })
 			.await
 			.unwrap_err();
 		assert_eq!(error_code(&error), "user.forbidden");
@@ -633,9 +629,9 @@ async fn a_connected_node_whose_vm_does_not_answer_yet_is_asked_again_and_not_dr
 async fn a_node_that_was_booting_when_its_vm_started_again_is_given_up_with_no_delay() {
 	let fixture = Fixture::new().await;
 	let first = fixture.ready().await;
-	// A load request adds a second node. Its app is spawned, and nothing
+	// A second node is added. Its app is spawned, and nothing
 	// has seen it connected yet.
-	fixture.load(&first).await.unwrap();
+	fixture.add_node();
 	fixture.step().await;
 	let booting = fixture.ids(NodeState::Booting);
 	assert_eq!(booting.len(), 1);
@@ -669,7 +665,7 @@ async fn a_node_that_was_booting_when_its_vm_started_again_is_given_up_with_no_d
 async fn a_booting_node_whose_vm_does_not_answer_is_given_up_with_no_delay() {
 	let fixture = Fixture::new().await;
 	let first = fixture.ready().await;
-	fixture.load(&first).await.unwrap();
+	fixture.add_node();
 	fixture.step().await;
 	assert_eq!(fixture.ids(NodeState::Booting).len(), 1);
 
@@ -739,7 +735,6 @@ async fn the_lease_is_taken_before_the_spawn() {
 		json!({
 			"environment": {
 				"LOG_LEVEL": "info",
-				"PORT": "3000",
 				"RIVETKIT_RUNTIME": "wasm",
 				"RIVET_ENDPOINT": "http://engine.test:6420",
 				"RIVET_ENVOY_KEY": node.id,
@@ -777,7 +772,11 @@ async fn the_lease_is_taken_before_the_spawn() {
 		TokenRequest {
 			namespace: "dynamic-app-acme".to_owned(),
 			duration: 86_400,
-			grants: vec![Grant::new("node", GrantTarget::Any, &["create"])],
+			grants: vec![
+				Grant::new("node", GrantTarget::Any, &["create"]),
+				Grant::new("actor", GrantTarget::Any, &["create", "list", "read"]),
+				Grant::new("actor_gateway", GrantTarget::Any, &["create", "read"]),
+			],
 		}
 	);
 	// The id is a UUID, which the Engine wants of a node's key.
@@ -1025,12 +1024,11 @@ async fn an_idle_exit_or_a_report_that_does_not_match_boots_nothing() {
 #[tokio::test]
 async fn a_scale_up_with_no_active_release_is_refused() {
 	let harness = Harness::new();
-	harness.app().create(ConfigInput::default()).await.unwrap();
+	harness.app().create(CreateInput::default()).await.unwrap();
 	let error = harness
 		.app()
 		.scale_up(ScaleUp {
 			key: harness.state().scale_up_key,
-			load: None,
 		})
 		.await
 		.unwrap_err();
@@ -1268,187 +1266,6 @@ async fn a_scale_up_that_waits_for_its_node_ends_when_the_app_is_deleted() {
 }
 
 #[tokio::test]
-async fn a_load_request_boots_a_second_node_and_is_answered_at_once() {
-	let fixture = Fixture::new().await;
-	let first = fixture.ready().await;
-	fixture.connect_never();
-	// Long after the node connected, so no earlier request answers this one.
-	fixture.advance(60_000);
-	let (pauses, lists, calls) = (
-		fixture.pauses(),
-		fixture.lists(),
-		fixture.harness.vms.calls().len(),
-	);
-
-	// The first node reached the hint. The answer waits for nothing: no
-	// look at the Engine, no call to a VM.
-	fixture.load(&first).await.unwrap();
-	assert_eq!(fixture.pauses(), pauses);
-	assert_eq!(fixture.lists(), lists);
-	assert_eq!(fixture.harness.vms.calls().len(), calls);
-	let nodes = fixture.nodes();
-	assert_eq!(nodes.len(), 2);
-	assert_eq!(nodes[1].state, NodeState::Booting);
-	assert_eq!(nodes[1].spawned_ms, None);
-
-	// The step after the answer boots it, beside the node that asked.
-	let next = fixture.step().await;
-	let second = fixture.nodes()[1].id.clone();
-	assert_eq!(fixture.spawned(), [first.clone(), second.clone()]);
-	assert_eq!(fixture.ids(NodeState::Ready), std::slice::from_ref(&first));
-	// Its first check is two seconds after the spawn.
-	assert_eq!(next, Some(fixture.now() + 2_000));
-	fixture.connect_all();
-	fixture.advance(2_000);
-	fixture.step().await;
-	assert_eq!(fixture.ids(NodeState::Ready), [first, second]);
-	assert!(fixture.destroyed().is_empty());
-	assert!(fixture.signaled().is_empty());
-
-	// `status` lists both.
-	let status = fixture.harness.app().status().await.unwrap();
-	assert_eq!(status.state, "running");
-	assert_eq!(status.nodes.len(), 2);
-}
-
-#[tokio::test]
-async fn a_load_request_while_a_node_boots_adds_nothing() {
-	let fixture = Fixture::new().await;
-	let first = fixture.ready().await;
-	fixture.connect_never();
-
-	// The node asks again while the node it asked for is on its way: before
-	// its VM is up, and after its app was spawned.
-	fixture.load(&first).await.unwrap();
-	fixture.load(&first).await.unwrap();
-	assert_eq!(fixture.nodes().len(), 2);
-	fixture.step().await;
-	fixture.load(&first).await.unwrap();
-	assert_eq!(fixture.nodes().len(), 2);
-	assert_eq!(fixture.spawned().len(), 2);
-
-	// Two nodes that reach the hint together add one node between them.
-	fixture.connect_all();
-	fixture.advance(2_000);
-	fixture.step().await;
-	let ready = fixture.ids(NodeState::Ready);
-	assert_eq!(ready.len(), 2);
-	let apps: Vec<_> = (0..8).map(|_| fixture.harness.app()).collect();
-	let asks = apps.iter().enumerate().map(|(index, app)| {
-		app.scale_up(ScaleUp {
-			load: Some(ready[index % 2].clone()),
-			..fixture.request()
-		})
-	});
-	assert!(join_all(asks).await.iter().all(Result::is_ok));
-	assert_eq!(fixture.nodes().len(), 3);
-	assert_eq!(fixture.ids(NodeState::Booting).len(), 1);
-}
-
-#[tokio::test]
-async fn a_load_request_at_the_most_nodes_adds_nothing() {
-	let mut fixture = Fixture::new().await;
-	fixture.harness.deps.max_nodes = 3;
-	let ready = fixture.ready_nodes(3).await;
-
-	// Every node of the app is past the hint, and the app is at its most.
-	for node in &ready {
-		fixture.load(node).await.unwrap();
-	}
-	assert_eq!(fixture.nodes().len(), 3);
-	assert_eq!(fixture.ids(NodeState::Ready), ready);
-	fixture.step().await;
-	assert_eq!(fixture.spawned().len(), 3);
-
-	// A node that left makes room for one more.
-	fixture.exit(&ready[2], 0);
-	fixture.advance(30_000);
-	fixture.step().await;
-	assert_eq!(fixture.nodes().len(), 2);
-	fixture.load(&ready[0]).await.unwrap();
-	assert_eq!(fixture.nodes().len(), 3);
-}
-
-#[tokio::test]
-async fn a_load_request_from_a_node_that_is_not_the_apps_adds_nothing() {
-	let fixture = Fixture::new().await;
-	let old = fixture.ready().await;
-	fixture.connect_never();
-
-	// A node the app never had, and no node at all.
-	for sender in ["9a3e24f5-01a0-4b6c-988d-de5d6c80f10b", ""] {
-		fixture.load(sender).await.unwrap();
-		assert_eq!(fixture.nodes().len(), 1);
-	}
-
-	// A node on its way out: a new release replaced it, and it drains.
-	fixture.harness.deploy("b", true).await;
-	fixture.step().await;
-	fixture.connect_all();
-	fixture.advance(2_000);
-	fixture.step().await;
-	assert_eq!(fixture.ids(NodeState::Draining), std::slice::from_ref(&old));
-	assert_eq!(fixture.nodes().len(), 2);
-	fixture.load(&old).await.unwrap();
-	assert_eq!(fixture.nodes().len(), 2);
-	assert_eq!(fixture.spawned().len(), 2);
-}
-
-#[tokio::test]
-async fn a_load_request_while_the_release_backs_off_adds_nothing() {
-	let fixture = Fixture::new().await;
-	let release = fixture.harness.state().active_release.unwrap();
-	let first = fixture.ready().await;
-	fixture.connect_never();
-
-	// The node that a load request asked for does not boot.
-	fixture.world.lock().unwrap().spawn_fails = true;
-	fixture.load(&first).await.unwrap();
-	fixture.step().await;
-	assert_eq!(fixture.nodes().len(), 1);
-	assert_eq!(fixture.harness.state().backoff[&release].delay_ms, 5_000);
-	// The node that asked is untouched.
-	assert_eq!(fixture.ids(NodeState::Ready), std::slice::from_ref(&first));
-
-	// The full node asks again, a quarter of the hint later. The release
-	// is not booted in a loop: nothing is added until its delay is over.
-	fixture.world.lock().unwrap().spawn_fails = false;
-	fixture.advance(4_999);
-	fixture.load(&first).await.unwrap();
-	assert_eq!(fixture.nodes().len(), 1);
-	fixture.advance(1);
-	fixture.load(&first).await.unwrap();
-	assert_eq!(fixture.nodes().len(), 2);
-}
-
-#[tokio::test]
-async fn a_load_request_is_refused_with_a_wrong_key_and_for_an_app_being_deleted() {
-	let fixture = Fixture::new().await;
-	let first = fixture.ready().await;
-
-	let error = fixture
-		.harness
-		.app()
-		.scale_up(ScaleUp {
-			key: "0".repeat(64),
-			load: Some(first.clone()),
-		})
-		.await
-		.unwrap_err();
-	assert_eq!(error_code(&error), "user.forbidden");
-	assert_eq!(fixture.nodes().len(), 1);
-
-	// `delete` has started: the request is refused and adds no node.
-	fixture
-		.harness
-		.store
-		.change(&mut |state| state.deleting = true);
-	let error = fixture.load(&first).await.unwrap_err();
-	assert_eq!(error_code(&error), "user.app_deleting");
-	assert_eq!(fixture.nodes().len(), 1);
-}
-
-#[tokio::test]
 async fn a_request_that_finds_no_node_drops_every_node_that_exited_and_boots_one() {
 	let fixture = Fixture::new().await;
 	let old = fixture.ready_nodes(3).await;
@@ -1482,8 +1299,8 @@ async fn a_request_that_finds_no_node_waits_for_a_node_that_is_booting() {
 	let first = fixture.ready().await;
 	fixture.connect_never();
 
-	// A load request's node is on its way when the first node dies.
-	fixture.load(&first).await.unwrap();
+	// Another node is on its way when the first node dies.
+	fixture.add_node();
 	fixture.step().await;
 	let second = fixture.nodes()[1].id.clone();
 	fixture.advance(100);
@@ -1598,9 +1415,9 @@ async fn a_node_that_left_by_itself_is_dropped_and_the_others_stay() {
 #[tokio::test]
 async fn delete_destroys_every_node_of_the_app() {
 	let fixture = Fixture::new().await;
-	let nodes = fixture.ready_nodes(3).await;
+	fixture.ready_nodes(3).await;
 	// A fourth is still booting.
-	fixture.load(&nodes[0]).await.unwrap();
+	fixture.add_node();
 	fixture.step().await;
 	assert_eq!(fixture.nodes().len(), 4);
 	let all = fixture.spawned();

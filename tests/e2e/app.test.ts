@@ -38,20 +38,16 @@ test("create makes a namespace and a pool that asks Services to scale up", async
 		expect(plain(await app.get())).toEqual(created);
 
 		// The Engine posts to this URL when an actor of the app finds no
-		// node, and waits this long for the answer. Experimental: it also
-		// posts when a node of the app holds this many actors.
+		// node, and waits this long for the answer.
 		const { status, body } = await engine(
 			`/pools/default?namespace=dynamic-app-${id}`,
 		);
 		expect(status).toBe(200);
 		expect(body.pool).toMatchObject({
 			drain_on_version_upgrade: true,
-			scale_up: {
-				timeout_ms: 35_000,
-				experimental_actors_per_node_hint: 900,
-			},
+			scale_up_experimental: { timeout_ms: 35_000 },
 		});
-		expect(body.pool.scale_up.url).toMatch(
+		expect(body.pool.scale_up_experimental.url).toMatch(
 			new RegExp(
 				`^${stack.servicesUrl}/dynamic-apps/v1/apps/${id}/scale-up\\?key=[0-9a-f]{64}$`,
 			),
@@ -215,10 +211,13 @@ test("delete removes the namespace", async () => {
 	await expect(
 		services.agentOS.get(["dynamic-apps", id, node.id]).v1.vm.lease({}),
 	).rejects.toThrow();
-	// The id is spent: an app with it cannot be made again.
-	await expect(apps.getOrCreate([id]).create({})).rejects.toMatchObject({
-		code: "app_id_taken",
+	// The id can be used again, and starts with nothing of the old app.
+	const again = apps.getOrCreate([id]);
+	expect(plain(await again.create({}))).toMatchObject({
+		activeRelease: null,
+		namespace: `dynamic-app2-${id}`,
 	});
+	await again.delete();
 });
 
 test("delete removes an app whose actors are awake", async () => {
@@ -251,21 +250,18 @@ test("delete removes an app whose actors are awake", async () => {
 		// The Engine asks for a node again the moment the node goes, because
 		// its actors were awake. When it does depends on its timing, so the
 		// test sends the same request all through the delete. Every other
-		// one is a load request, as from the node at its actor hint, which
-		// would add a second node.
+		// one is for HTTP, which names no actor.
 		const { body } = await engine(`/pools/default?namespace=${namespace}`);
-		const ask = async (load = false) => {
-			const response = await fetch(body.pool.scale_up.url, {
+		const ask = async (http = false) => {
+			const response = await fetch(body.pool.scale_up_experimental.url, {
 				method: "POST",
 				headers: { "Content-Type": "application/json" },
 				body: JSON.stringify({
 					namespace,
 					pool: "default",
-					actor_name: "counter",
-					actor_id: "none",
-					...(load
-						? { reason: "load", node: status.nodes[0].id, actor_count: 900 }
-						: {}),
+					...(http
+						? { reason: "http" }
+						: { actor_name: "counter", actor_id: "none" }),
 				}),
 			});
 			return response.status;

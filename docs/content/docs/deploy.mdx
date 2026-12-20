@@ -14,7 +14,6 @@ import { createDynamicApps, DynamicAppsError } from "@rivet-dev/dynamic-apps";
 const apps = createDynamicApps({
   endpoint: process.env.RIVET_ENDPOINT!,
   token: process.env.RIVET_TOKEN!,
-  servicesEndpoint: process.env.RIVET_SERVICES_ENDPOINT,
 });
 ```
 
@@ -26,13 +25,18 @@ Pass the app's files as an object of path to content. Content is a string or a
 ```ts
 const second = await apps.deploy("my-app", {
   source: {
-    "package.json": JSON.stringify({ name: "my-app", type: "module" }),
+    "package.json": JSON.stringify({
+      name: "my-app",
+      type: "module",
+      dependencies: { rivetkit: "^3.0.0" },
+    }),
     "index.js": `
-      import { createServer } from "node:http";
+      import { setup } from "rivetkit";
 
-      createServer((request, response) => {
-        response.end("hello from the second release");
-      }).listen(Number(process.env.PORT));
+      setup({
+        use: {},
+        fetch: () => new Response("hello from the second release"),
+      }).start();
     `,
   },
 });
@@ -94,10 +98,10 @@ await apps.activate("my-app", first.id);
 
 A release's `status` is `building`, `built`, `active` or `failed`.
 
-When the active release changes, HTTP requests reach the new release within
-about ten seconds. Each of the app's nodes is replaced: a new node starts
-first, then the old one stops and its actors move over with their state. An actor's
-`onSleep` hook runs before it moves.
+When the active release changes, the app's node is replaced: a new node starts
+first, then the old one finishes its requests and stops, and its actors move
+over with their state. An actor's `onSleep` hook runs before it moves. An app
+with no node running starts its next one with the new release.
 
 An app keeps its newest 20 releases. Older ones are removed, never the active
 one.
@@ -127,9 +131,9 @@ await apps.update("my-app-production", {
 ```
 
 `update` replaces the whole `env` object when you pass one, and replaces
-each of the app's nodes with one that has the new values. Values are plain
+the app's node with one that has the new values. Values are plain
 text that anyone with your token can read back, so do not put secrets in them. Names that start with
-`RIVET`, and `PORT` and `NODE_ENV`, are reserved.
+`RIVET`, and `NODE_ENV`, are reserved.
 
 ## Limits
 

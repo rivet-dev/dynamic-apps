@@ -14,7 +14,6 @@ test("create, deploy, fetch, call an actor, read logs, delete", async () => {
 	const apps = createDynamicApps({
 		endpoint: stack.endpoint,
 		token: stack.token,
-		servicesEndpoint: stack.servicesUrl,
 	});
 	const id = unique("sdk");
 	let deleted = false;
@@ -56,7 +55,9 @@ test("create, deploy, fetch, call an actor, read logs, delete", async () => {
 			env: "warn",
 		});
 		expect(echo.headers["x-trace"]).toBe("t-1");
-		expect(echo.headers.authorization).toBeUndefined();
+		// The caller's own credential reaches the app, and the SDK's token does not.
+		expect(echo.headers.authorization).toBe("Bearer a-user-session");
+		expect(JSON.stringify(echo)).not.toContain(stack.token);
 		expect(
 			await (await apps.fetch(id, new Request("https://x.test/"))).text(),
 		).toBe("hello from sdk");

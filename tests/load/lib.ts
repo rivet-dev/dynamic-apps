@@ -498,7 +498,6 @@ export async function startStack(
 		const apps = createDynamicApps({
 			endpoint: stack.endpoint,
 			token: stack.token,
-			servicesEndpoint: stack.servicesUrl,
 		});
 		const ctx: Context = {
 			stack,

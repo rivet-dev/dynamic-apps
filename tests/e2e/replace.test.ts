@@ -1,6 +1,6 @@
 // A node is replaced before its token ends: 23 hours after it was booted,
 // an hour before the token's 24. Services runs here with that age set to 45
-// seconds, so the replacement of an app's nodes is seen on a live stack.
+// seconds, so the replacement of an app's node is seen on a live stack.
 import { afterAll, beforeAll, expect, test } from "vitest";
 import {
 	appClient,
@@ -16,7 +16,6 @@ import {
 } from "./helpers.ts";
 import { startServices, stopServices } from "./stack.ts";
 
-const HINT = 8;
 const REPLACE_AGE_MS = 45_000;
 
 let fixture: TestApp;
@@ -26,8 +25,6 @@ beforeAll(async () => {
 	// The settings are read when Services starts.
 	await stopServices(stack, "SIGTERM");
 	await startServices(stack, {
-		DYNAMIC_APPS_EXPERIMENTAL_NODE_ACTOR_HINT: String(HINT),
-		DYNAMIC_APPS_EXPERIMENTAL_MAX_NODES: "3",
 		DYNAMIC_APPS_NODE_REPLACE_AGE_MS: String(REPLACE_AGE_MS),
 	});
 	fixture = await createApp();
@@ -49,28 +46,15 @@ function ready(status: any): string[] {
 		.map((node: any) => node.id);
 }
 
-test("each node that reaches the age is replaced by a new node while the actors are called", async () => {
-	// Sixteen awake actors on two nodes.
+test("a node that reaches the age is replaced by a new node while the actors are called", async () => {
+	// Sixteen awake actors on the app's node.
 	const keys = Array.from({ length: 16 }, (_, index) => `k${index}`);
-	const touch = (count: number) =>
-		Promise.all(
-			keys
-				.slice(0, count)
-				.map((key) => client.counter.getOrCreate([key]).info()),
-		);
+	const touch = () =>
+		Promise.all(keys.map((key) => client.counter.getOrCreate([key]).info()));
 	const born = Date.now();
-	await touch(10);
-	const first = await waitFor(
-		"two ready nodes",
-		60_000,
-		async () => {
-			await touch(10);
-			const nodes = ready(await appStatus(fixture.app));
-			return nodes.length === 2 && nodes;
-		},
-		500,
-	);
-	await touch(16);
+	await touch();
+	const first = ready(await appStatus(fixture.app));
+	expect(first).toHaveLength(1);
 
 	// Every actor is called again and again while the nodes are replaced.
 	const calls: Array<{ node: string; failed: boolean }> = [];
@@ -93,12 +77,12 @@ test("each node that reaches the age is replaced by a new node while the actors 
 		// thirty seconds. Each old node stays until the node that replaces it
 		// is connected, then drains, and its actors wake on the new nodes.
 		replaced = await waitFor(
-			"two new ready nodes and no old one",
+			"a new ready node and no old one",
 			180_000,
 			async () => {
 				const status = await appStatus(fixture.app);
 				return (
-					ready(status).length >= 2 &&
+					ready(status).length === 1 &&
 					status.nodes.every((node: any) => !first.includes(node.id)) &&
 					ready(status)
 				);
@@ -112,7 +96,7 @@ test("each node that reaches the age is replaced by a new node while the actors 
 			"every actor to answer from a new node",
 			60_000,
 			async () => {
-				const infos = await touch(16);
+				const infos = await touch();
 				return infos.every((info: any) => !first.includes(info.node));
 			},
 			1000,
@@ -139,5 +123,5 @@ test("each node that reaches the age is replaced by a new node while the actors 
 		const vms = await nodeVms(fixture.id);
 		return vms.every((vm) => !first.some((node) => vm.endsWith(node)));
 	});
-	expect(replaced.length).toBeGreaterThanOrEqual(2);
+	expect(replaced).toHaveLength(1);
 });

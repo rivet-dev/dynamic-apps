@@ -75,8 +75,8 @@ fn pool_config() -> PoolConfig {
 		scale_up: ScaleUpConfig {
 			url: "http://services.internal/dynamic-apps/v1/apps/acme/scale-up?key=abc".into(),
 			timeout_ms: 35_000,
-			experimental_actors_per_node_hint: Some(900),
 		},
+		hostnames: Some(vec!["acme.apps.test".to_owned()]),
 	}
 }
 
@@ -85,7 +85,7 @@ async fn the_engine_client_sends_the_pool_body_the_engine_expects() {
 	let engine = StubEngine::start(|_| (200, json!({ "pool": {} }))).await;
 	engine
 		.client()
-		.put_pool("dynamic-app-acme", &pool_config())
+		.put_pool("dynamic-app-acme", "default", &pool_config())
 		.await
 		.unwrap();
 
@@ -97,37 +97,13 @@ async fn the_engine_client_sends_the_pool_body_the_engine_expects() {
 			authorization: Some("Bearer management-token".into()),
 			body: json!({
 				"drain_on_version_upgrade": true,
-				"scale_up": {
+				"scale_up_experimental": {
 					"url": "http://services.internal/dynamic-apps/v1/apps/acme/scale-up?key=abc",
 					"timeout_ms": 35000,
-					"experimental_actors_per_node_hint": 900,
 				},
+				"hostnames": ["acme.apps.test"],
 			}),
 		}]
-	);
-}
-
-#[tokio::test]
-async fn a_pool_with_no_actor_hint_is_sent_without_the_field() {
-	let engine = StubEngine::start(|_| (200, json!({ "pool": {} }))).await;
-	let mut pool = pool_config();
-	pool.scale_up.experimental_actors_per_node_hint = None;
-	engine
-		.client()
-		.put_pool("dynamic-app-acme", &pool)
-		.await
-		.unwrap();
-
-	// The body an Engine that does not know the hint takes.
-	assert_eq!(
-		engine.received()[0].body,
-		json!({
-			"drain_on_version_upgrade": true,
-			"scale_up": {
-				"url": "http://services.internal/dynamic-apps/v1/apps/acme/scale-up?key=abc",
-				"timeout_ms": 35000,
-			},
-		})
 	);
 }
 
@@ -195,7 +171,10 @@ async fn the_pools_nodes_are_read_in_the_engines_shape() {
 	.await;
 	let client = engine.client();
 
-	let nodes = client.list_pool_nodes("dynamic-app-acme").await.unwrap();
+	let nodes = client
+		.list_pool_nodes("dynamic-app-acme", "default")
+		.await
+		.unwrap();
 	assert_eq!(
 		nodes
 			.iter()
@@ -220,7 +199,12 @@ async fn an_actor_is_found_or_made_by_name_and_key() {
 	.await;
 	let actor_id = engine
 		.client()
-		.get_or_create_actor("dynamic-app-acme", "chat", &["room/1".into(), "".into()])
+		.get_or_create_actor(
+			"dynamic-app-acme",
+			"default",
+			"chat",
+			&["room/1".into(), "".into()],
+		)
 		.await
 		.unwrap();
 
@@ -233,38 +217,106 @@ async fn an_actor_is_found_or_made_by_name_and_key() {
 	);
 }
 
-#[tokio::test]
-async fn a_namespace_that_exists_is_created_without_error_and_a_missing_one_deletes_cleanly() {
-	let engine = StubEngine::start(|request| {
-		if request.method == "POST" && request.path == "/namespaces" {
-			(
-				400,
-				json!({ "group": "namespace", "code": "name_not_unique", "message": "taken" }),
-			)
-		} else {
-			(
-				404,
-				json!({ "group": "namespace", "code": "not_found", "message": "missing" }),
-			)
+/// A namespace as the Engine describes it.
+fn namespace(status: &str, parent: Option<&str>) -> Value {
+	let parent = parent.map(|parent| json!({ "namespace": parent, "fork_number": 1 }));
+	json!({ "name": "dynamic-app-acme", "status": status, "forked_from": parent })
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_create_returns_once_the_fork_serves() {
+	let reads = Arc::new(Mutex::new(vec!["live", "forking"]));
+	let engine = StubEngine::start(move |request| {
+		if request.method == "POST" {
+			return (200, json!({ "namespace": namespace("forking", None) }));
 		}
+		let status = reads.lock().unwrap().pop().unwrap();
+		let parent = (status == "live").then_some("production");
+		(200, json!({ "namespaces": [namespace(status, parent)] }))
+	})
+	.await;
+	let created = engine
+		.client()
+		.create_namespace("dynamic-app-acme", Some("production"))
+		.await
+		.unwrap();
+	assert_eq!(created, NamespaceCreate::Ready);
+	let received = engine.received();
+	assert_eq!(
+		received[0].body,
+		json!({ "name": "dynamic-app-acme", "fork_from": "production" })
+	);
+	assert_eq!(received[1].path, "/namespaces?name=dynamic-app-acme");
+	assert_eq!(received.len(), 3);
+}
+
+#[tokio::test]
+async fn a_name_in_use_is_taken_unless_it_is_what_was_asked_for() {
+	for (status, parent, asked, expected) in [
+		// A create that was cut short is called again.
+		("live", None, None, NamespaceCreate::Ready),
+		("live", Some("a"), Some("a"), NamespaceCreate::Ready),
+		// Another parent, or none: not what was asked for.
+		("live", Some("a"), Some("b"), NamespaceCreate::Taken),
+		("live", Some("a"), None, NamespaceCreate::Taken),
+		("live", None, Some("a"), NamespaceCreate::Taken),
+		("archiving", None, None, NamespaceCreate::Taken),
+		("archived", None, None, NamespaceCreate::Taken),
+		("failed", Some("a"), Some("a"), NamespaceCreate::Taken),
+	] {
+		let engine = StubEngine::start(move |request| {
+			if request.method == "POST" {
+				let body =
+					json!({ "group": "namespace", "code": "name_not_unique", "message": "" });
+				return (409, body);
+			}
+			(200, json!({ "namespaces": [namespace(status, parent)] }))
+		})
+		.await;
+		let created = engine
+			.client()
+			.create_namespace("dynamic-app-acme", asked)
+			.await
+			.unwrap();
+		assert_eq!(created, expected, "{status} {parent:?} {asked:?}");
+	}
+}
+
+#[tokio::test]
+async fn a_fork_that_fails_is_an_error_and_not_a_taken_name() {
+	let engine =
+		StubEngine::start(|_| (200, json!({ "namespace": namespace("failed", None) }))).await;
+	let created = engine
+		.client()
+		.create_namespace("dynamic-app-acme", Some("production"))
+		.await;
+	assert!(created.is_err());
+	assert_eq!(engine.received().len(), 1);
+}
+
+#[tokio::test]
+async fn a_missing_namespace_deletes_cleanly_and_other_refusals_are_errors() {
+	let engine = StubEngine::start(|_| {
+		(
+			404,
+			json!({ "group": "namespace", "code": "not_found", "message": "missing" }),
+		)
 	})
 	.await;
 	let client = engine.client();
-
-	client.create_namespace("dynamic-app-acme").await.unwrap();
 	client.delete_namespace("dynamic-app-acme").await.unwrap();
+	assert_eq!(
+		engine.received()[0].path,
+		"/namespaces/dynamic-app-acme/archive"
+	);
 	// Any other refusal is an error that names the Engine's code.
 	let error = client
-		.list_pool_nodes("dynamic-app-acme")
+		.list_pool_nodes("dynamic-app-acme", "default")
 		.await
 		.unwrap_err();
 	assert!(
 		is_engine_error(&error, "namespace", "not_found"),
 		"{error:#}"
-	);
-	assert_eq!(
-		engine.received()[1].path,
-		"/namespaces/dynamic-app-acme/archive"
 	);
 }
 
@@ -280,7 +332,7 @@ async fn a_failed_request_is_retried_once() {
 
 	let error = engine
 		.client()
-		.list_pool_nodes("dynamic-app-acme")
+		.list_pool_nodes("dynamic-app-acme", "default")
 		.await
 		.unwrap_err();
 	assert!(is_engine_error(&error, "core", "unavailable"), "{error:#}");

@@ -13,9 +13,8 @@ use rusty_s3::{Bucket, Credentials, S3Action, UrlStyle};
 
 use crate::release::Artifacts;
 
-/// How long one digest keeps the same download URL. A stateless VM is found
-/// by its config, URL included, so a new URL for every request would boot a
-/// new VM for every request.
+/// How long one digest keeps the same download URL, so a release's VMs get
+/// equal configs.
 const URL_KEEP: Duration = Duration::from_secs(23 * 60 * 60);
 /// How long a download URL works. A VM gets a URL that is up to `URL_KEEP`
 /// old and is replaced within 23 h, and it may download its release again at

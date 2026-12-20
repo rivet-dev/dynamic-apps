@@ -1,10 +1,8 @@
-//! An app's nodes: the VMs that run its actors. The Engine asks for one when
-//! an actor finds no node, and the app actor boots it and answers once it has
-//! connected. Experimentally, a node that reaches the pool's actor hint asks
-//! for another, and the app actor boots one more, up to a few per app. A
-//! node's process exits by itself after it has run no actor for a while, so
-//! an idle app has no VM. The app actor also replaces each node when the
-//! release or its config changes.
+//! An app's node: the VM that runs its actors and serves its HTTP requests.
+//! The Engine asks for it when either finds no node, and the app actor boots it and answers once it has
+//! connected. A node's process exits by itself after it has run no actor and
+//! served no HTTP request for a while, so an idle app has no VM. The app
+//! actor also replaces the node when the release or its config changes.
 
 use anyhow::{bail, Context, Result};
 use futures_util::future::join_all;
@@ -14,7 +12,7 @@ use serde_json::{json, Value};
 use crate::app::{App, AppState, Network};
 use crate::engine::{Grant, GrantTarget, PoolNode, TokenRequest};
 use crate::error::user_error;
-use crate::names::{APP_ACTOR, LOGS_ACTOR, POOL};
+use crate::names::{APP_ACTOR, LOGS_ACTOR};
 use crate::release::{Release, PACKAGE_NAME};
 use crate::vms;
 
@@ -39,8 +37,6 @@ const RESTART_AGAIN_AFTER_MS: i64 = 5_000;
 const NODE_TOKEN_SECONDS: u64 = 86_400;
 /// How long a node's process gets after SIGTERM when its VM is destroyed.
 const SHUTDOWN_GRACE_MS: u32 = 15_000;
-/// The port an app serves HTTP on.
-pub(crate) const APP_PORT: u16 = 3000;
 /// The most rounds of work one step does before it waits for the next tick.
 const MAX_ROUNDS: usize = 8;
 /// How long a scale-up request waits for the node to connect before it
@@ -117,10 +113,6 @@ pub struct Backoff {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ScaleUp {
 	pub key: String,
-	/// Experimental. Set for a load request: the node that reached the
-	/// pool's actor hint and asks for another node.
-	#[serde(default, skip_serializing_if = "Option::is_none")]
-	pub load: Option<String>,
 }
 
 /// From a node's VM: one of its processes exited. What its exit sink sends.
@@ -182,27 +174,6 @@ impl AppState {
 			.as_ref()
 			.and_then(|release| self.backoff.get(release))
 			.is_some_and(|backoff| now < backoff.until_ms)
-	}
-
-	/// Experimental. A node reached the pool's actor hint and asks for
-	/// another. Adds one, which the next step boots, when the node that asks
-	/// is a node of the app, no node is on its way and the app has fewer
-	/// than `max_nodes`. Returns whether it did.
-	fn add_node_for_load(&mut self, sender: &str, max_nodes: usize, now: i64) -> bool {
-		let booting = self
-			.nodes
-			.iter()
-			.any(|node| node.state == NodeState::Booting);
-		let may_add = !self.deleting
-			&& self.active_release.is_some()
-			&& self.live_nodes().any(|node| node.id == sender)
-			&& !booting
-			&& self.live_nodes().count() < max_nodes
-			&& !self.backing_off(now);
-		if may_add {
-			self.add_node(now, None);
-		}
-		may_add
 	}
 
 	fn add_node(&mut self, now: i64, replaces: Option<String>) {
@@ -607,35 +578,15 @@ fn connected_keys(nodes: &[PoolNode]) -> Vec<String> {
 }
 
 impl App<'_> {
-	/// The Engine found no node for one of the app's actors. Makes sure a
+	/// The Engine found no node for an actor or an HTTP request. Makes sure a
 	/// node of the app is connected, booting one when there is none, and
 	/// returns once the Engine lists it. Requests that arrive together share
 	/// one boot. An app that is being deleted refuses, and boots nothing.
-	///
-	/// Experimental: a load request, from a node that reached the pool's
-	/// actor hint, returns at once. It adds one node when the app may have
-	/// one more, and the caller's next step boots it.
 	pub(crate) async fn scale_up(&self, input: ScaleUp) -> Result<()> {
 		let arrived = self.now();
 		let state = self.created()?;
 		if !same_bytes(input.key.as_bytes(), state.scale_up_key.as_bytes()) {
 			return Err(user_error("forbidden", "the scale-up key is wrong"));
-		}
-		if let Some(sender) = &input.load {
-			let max_nodes = self.deps.max_nodes as usize;
-			// One change of the state, so two nodes that ask together add one.
-			let (added, nodes) = self.change_state(|state| {
-				let added = state.add_node_for_load(sender, max_nodes, arrived);
-				(added, state.nodes.len())
-			});
-			tracing::info!(
-				app_id = self.app_id,
-				node_id = sender,
-				added,
-				nodes,
-				"experimental load request"
-			);
-			return Ok(());
 		}
 		tracing::debug!(step = "app.scale_up", app_id = self.app_id, "cold path");
 
@@ -710,7 +661,7 @@ impl App<'_> {
 			let listed = self
 				.deps
 				.engine
-				.list_pool_nodes(&self.namespace())
+				.list_pool_nodes(&self.namespace(), &self.pool_name())
 				.await
 				.context("list the pool's nodes")?;
 			let connected = connected_keys(&listed);
@@ -799,7 +750,12 @@ impl App<'_> {
 				node.spawned_ms
 					.is_some_and(|spawned| now - spawned < FAST_CONNECT_POLL_FOR_MS)
 			});
-			(self.deps.pause)(if booting { FAST_CONNECT_POLL_MS } else { CONNECT_POLL_MS }).await;
+			(self.deps.pause)(if booting {
+				FAST_CONNECT_POLL_MS
+			} else {
+				CONNECT_POLL_MS
+			})
+			.await;
 		}
 	}
 
@@ -849,7 +805,11 @@ impl App<'_> {
 	/// The keys of the nodes the Engine lists as connected and not stopping,
 	/// which are the nodes it gives actors to.
 	async fn connected_nodes(&self) -> Result<Vec<String>> {
-		let nodes = self.deps.engine.list_pool_nodes(&self.namespace()).await?;
+		let nodes = self
+			.deps
+			.engine
+			.list_pool_nodes(&self.namespace(), &self.pool_name())
+			.await?;
 		Ok(connected_keys(&nodes))
 	}
 
@@ -1056,7 +1016,14 @@ impl App<'_> {
 			.create_token(&TokenRequest {
 				namespace: namespace.clone(),
 				duration: NODE_TOKEN_SECONDS,
-				grants: vec![Grant::new("node", GrantTarget::Any, &["create"])],
+				// Beside running as a node, the app's code finds, creates and
+				// calls the app's own actors, from an actor or from the HTTP
+				// handler. Nothing here manages the namespace.
+				grants: vec![
+					Grant::new("node", GrantTarget::Any, &["create"]),
+					Grant::new("actor", GrantTarget::Any, &["create", "list", "read"]),
+					Grant::new("actor_gateway", GrantTarget::Any, &["create", "read"]),
+				],
 			})
 			.await
 			.context("mint the node's token")?;
@@ -1073,17 +1040,17 @@ impl App<'_> {
 			("RIVET_ENDPOINT", self.deps.engine_endpoint.as_str()),
 			("RIVET_NAMESPACE", &namespace),
 			("RIVET_TOKEN", &token),
-			("RIVET_POOL", POOL),
+			("RIVET_POOL", &self.pool_name()),
 			("RIVET_ENVOY_KEY", &node.id),
 			// The node leaves the pool and its process exits once it has run
-			// no actor for this long. The next scale-up boots another.
+			// no actor and served no HTTP request for this long. The next
+			// scale-up boots another.
 			(
 				"RIVET_EXPERIMENTAL_ENVOY_IDLE_EXIT_MS",
 				&self.deps.node_idle_exit_ms.to_string(),
 			),
 			("RIVET_NODE_VERSION", &node.generation.to_string()),
 			("RIVETKIT_RUNTIME", "wasm"),
-			("PORT", &APP_PORT.to_string()),
 		] {
 			environment.insert(name.to_owned(), value.to_owned());
 		}

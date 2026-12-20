@@ -15,19 +15,22 @@ only with Nathan's sign-off.
    `register(&mut Registry)` for its actors and a router for its HTTP routes,
    and Services imports it as a dependency, the same way it imports
    `rivet-durable-streams`. The JS SDK is thin: actions on the app's actor,
-   plus `fetch` and `logs`.
+   plus `fetch`, `logs` and the `dynamic-apps` deploy command for CI.
 2. **Vanilla RivetKit apps run unmodified,** in plain Node and in agentOS. An
-   app only calls `registry.start()`. How it serves HTTP is its own business.
-3. **One Rivet namespace per app,** owned by one `dynamicApps.app` actor.
-4. **Actors run on stateful VMs:** the existing hosted `agentOS` actor in
-   Services, with the envoy on.
-5. **HTTP runs on stateless VMs** cached in memory in each Services process,
-   with the envoy off (`RIVET_RUN_ENVOY=0`) and no gateway or actor in the
-   path. Services resolves the app's active release. The stateless VM API is
-   generic agentOS (it takes the full VM config on every call), not specific to
-   Dynamic Apps.
+   app only calls `registry.start()`, and serves HTTP with RivetKit's own
+   `setup({ fetch })`.
+3. **One Rivet namespace per app,** owned by one `dynamicApps.app` actor. The
+   Engine never gives a namespace's name out twice, so the app that takes a
+   deleted app's ID gets a numbered name (`dynamic-app2-shop`).
+4. **An app runs on one stateful VM, its node:** the existing hosted `agentOS`
+   actor in Services, with the envoy on. It runs the actors and the HTTP.
+5. **HTTP goes through the Engine to the node** (Nathan, Dec 19, 2026), by
+   RivetKit's HTTP handlers. Services puts the app's hostname on its pool and
+   is not in the path of a request. The Engine asks for a node when a request
+   finds none, as it does for an actor. This replaced the stateless VMs in
+   Services.
 6. **Scale to zero by default.** A node's process exits by itself once it has
-   run no actor for a minute, through RivetKit's experimental idle exit
+   run no actor, request or `waitUntil` work for a minute, through RivetKit's experimental idle exit
    (`RIVET_EXPERIMENTAL_ENVOY_IDLE_EXIT_MS`), and Services drops its VM.
 7. **Scaling up is blocking, from zero, onto one node per app** (Nathan,
    Dec 7, 2026). An actor that finds no node makes the Engine call the pool's
@@ -35,11 +38,9 @@ only with Nathan's sign-off.
    Services boots the app's one node VM and answers once it has connected.
    Never poll actor counts. The multi-node design (an actor maximum per node,
    a desired node count, a drain list) is shelved on the bookmark
-   `dynamic-apps-multinode`. Experimental scale-out (Dec 8, 2026): a node
-   that reaches the pool's actor hint makes the Engine send a load request
-   to the same endpoint, and Services boots one more node VM in the
-   background, up to a few per app. The hint is not a limit, and no actor
-   waits for the new node.
+   `dynamic-apps-multinode`, and the experimental scale-out by an actor hint
+   (Dec 8, 2026) on `dynamic-apps-dec8`. Neither is in use: the Engine stays
+   unchanged.
 8. **Releases are immutable,** built in Services inside an agentOS VM.
    Promotion reuses the built package.
 9. **Releases are kept in an S3 bucket, temporarily,** until the Files API
@@ -50,15 +51,22 @@ only with Nathan's sign-off.
     `RIVET_ENVOY_KEY` to the VM's ID, so the Engine's node list maps to VMs.
     Each node gets one 24 h token and is replaced at 23 h (projected
     credentials later).
-11. **Auth:** the caller's code guards HTTP in front of `apps.fetch`; browsers
-    reach actors with scoped per-actor JWTs.
+11. **Auth:** an app's HTTP is public, and the app checks its own callers.
+    Browsers reach actors with scoped per-actor JWTs. A node's token reaches
+    only its app's namespace.
 12. **Logs** go to a TEMP `dynamicApps.logs` actor in batches, a single point
     of failure; agentOS rate-limits each VM's logs on the sender side.
 13. **No host functions.** Dynamic Apps doesn't expose them.
-14. **Process:** the Engine is `max/v3` unchanged. RivetKit changes go on a
-    local stack above it (bookmark `tmp/dynamic-apps-single-node`), one
-    revision each, never merged. Services and agentOS work starts from
-    `main`. The rewrite deletes the old Dynamic Apps code first.
+14. **Process:** the Engine is `main` with the HTTP handler stack (bookmark
+    `rivetkit-fetch-handler`), unchanged. RivetKit changes go on a local stack
+    above it (bookmark `tmp/dynamic-apps-http`), one revision each, never
+    merged. Services and agentOS work starts from `main`. The rewrite deletes
+    the old Dynamic Apps code first.
+15. **Previews are experimental** (Nathan, Dec 19, 2026), and every name of
+    theirs says so. A preview is an app whose namespace is an Engine fork of
+    another. It deletes itself when nobody deploys to it. Services holds a
+    token for every namespace of the cluster, so it forks only the namespaces
+    of apps and those its config lists.
 
 # Limitations we accept
 
@@ -66,23 +74,20 @@ Document these for users when the rewrite ships.
 
 1. **No secrets.** App environment values are plain and can be read back.
 2. **No host functions.** App code can't call back into the caller's server.
-3. **A few nodes per app.** An app's actors share the memory of the node
-   they run on, and nothing caps how many a node takes. More nodes come
-   under load, by actor count only (experimental).
-4. **Stateless HTTP VMs keep no state.** Module-level state isn't shared and
-   idle VMs are evicted. Fine for plain HTTP and SSE.
-5. **HTTP takes one more hop:** the caller's server to Services.
-6. **HTTP handlers that call actors cross two VMs:** the stateless one, then
-   the node through the gateway. Clients that connect to actors directly don't.
-7. **Cold starts.** The first actor call to a cold app waits for a node to
-   boot; the first HTTP request to each Services process for a release boots a
-   stateless VM. A machine that has not run a release before downloads its
+3. **One node per app.** An app's actors and requests share one VM's memory
+   and CPU, and nothing caps how much a node takes.
+4. **An app's URL is public,** with no check of the caller and no rate limit
+   by Rivet.
+5. **No HTTP server of the app's own.** The WASM runtime has no upstream mode,
+   so a server that listens on a port gets no requests.
+6. **Cold starts.** The first request or actor call to a cold app waits for a
+   node to boot. A machine that has not run a release before downloads its
    package first.
-8. **Nodes that can't start actors aren't detected,** the same as plain
+7. **Nodes that can't start actors aren't detected,** the same as plain
    RivetKit.
-9. **Redeploying Services moves every app's actors,** gracefully.
-10. **Per-VM CPU limits are unconfirmed.**
-11. **Logs are best effort.** One TEMP actor per app holds a capped window, and
+8. **Redeploying Services moves every app's actors,** gracefully.
+9. **Per-VM CPU limits are unconfirmed.**
+10. **Logs are best effort.** One TEMP actor per app holds a capped window, and
     agentOS drops lines past each VM's rate limit.
 
 # Later (not in the MVP)
@@ -90,7 +95,7 @@ Document these for users when the rewrite ships.
 - **Static assets.** Declare them with `deploy({ source, assets: { directory,
   notFound, appFirst } })`, keep them out of the `.aospkg`, upload by content
   hash, and serve them from the Files API before the VM. Until then assets ride
-  in the package and the stateless VM serves them.
+  in the package and the app's `fetch` serves them.
 - **Projected credentials** for node tokens: rotate short tokens in a file
   and bind each to its envoy key, instead of one 24 h token per node.
 - **Host functions:** let app code call back into the caller's server, as

@@ -14,8 +14,6 @@ export interface DynamicAppsOptions {
 	token: string;
 	/** The namespace Rivet Services runs in. Default `default`. */
 	namespace?: string;
-	/** Where Rivet Services answers HTTP. Only `fetch` needs it. */
-	servicesEndpoint?: string;
 }
 
 export type Network = "allow" | "deny";
@@ -32,6 +30,23 @@ export interface AppConfigInput {
 	vm?: Partial<AppConfig["vm"]>;
 }
 
+export interface CreateInput extends AppConfigInput {
+	/**
+	 * Experimental. Makes the app a preview: it starts with a copy of the
+	 * actors and data of another app, or of a namespace Rivet Services is set
+	 * up to allow. What the preview writes never reaches the original. From an
+	 * app it also takes the `vm` settings, and not `env`. A preview deletes
+	 * itself a week after its last deploy.
+	 */
+	experimentalForkFrom?:
+		| { app: string }
+		| {
+				namespace: string;
+				/** The pool the namespace's actors use. Default `default`. */
+				pool?: string;
+		  };
+}
+
 export interface App {
 	id: string;
 	config: AppConfig;
@@ -40,6 +55,20 @@ export interface App {
 	/** Rises each time the app's node is replaced. */
 	generation: number;
 	createdAt: number;
+	/**
+	 * Where the app answers HTTP, for anyone. `null` when Rivet Services has
+	 * no domain for apps.
+	 */
+	url: string | null;
+	/** The namespace and the pool of the app's actors. */
+	namespace: string;
+	pool: string;
+	/** Experimental. Set for a preview. */
+	experimentalPreview?: {
+		/** The namespace the preview was forked from. */
+		forkedFrom: string;
+		expiresAt: number;
+	};
 }
 
 export interface Release {
@@ -88,7 +117,7 @@ export interface AppStatus {
 export interface LogRow {
 	seq: number;
 	tsMs: number;
-	/** `build`, `node` or `http`. */
+	/** `build` or `node`. */
 	source: string;
 	stream: string;
 	node: string;
@@ -134,7 +163,7 @@ export interface Transport {
 }
 
 export interface DynamicApps {
-	create(id: string, config?: AppConfigInput): Promise<App>;
+	create(id: string, input?: CreateInput): Promise<App>;
 	update(id: string, config: AppConfigInput): Promise<App>;
 	get(id: string): Promise<App>;
 	/** The ids of every app. */
@@ -145,12 +174,19 @@ export interface DynamicApps {
 	releases(id: string): Promise<Release[]>;
 	/** Makes a built release the one that serves the app. */
 	activate(id: string, releaseId: string): Promise<Release>;
-	/** Sends an HTTP request to the app. Check who is asking first. */
+	/**
+	 * Sends an HTTP request to the app, as a request to its `url` does. It
+	 * needs no DNS for the app's domain.
+	 */
 	fetch(id: string, request: Request): Promise<Response>;
 	/** A token a browser can use to reach one actor of the app. */
 	actorToken(id: string, input: ActorTokenInput): Promise<ActorToken>;
-	/** A RivetKit client for the app's actors, for use on the server. */
-	client(id: string): ReturnType<typeof createClient>;
+	/**
+	 * A RivetKit client for the app's actors, for use on the server. Pass what
+	 * `get` or `create` returned when the id belonged to a deleted app before,
+	 * because the app's namespace then has another name.
+	 */
+	client(app: string | App): ReturnType<typeof createClient>;
 	status(id: string): Promise<AppStatus>;
 	logs(id: string, options?: LogsOptions): AsyncIterable<LogRow>;
 }
@@ -159,6 +195,24 @@ const DEPLOY_TIMEOUT_MS = 10 * 60 * 1000;
 const DEPLOY_POLL_MS = 1000;
 /** How long one read of a followed log waits for a new row. */
 const LOGS_WAIT_MS = 25_000;
+/** How long `fetch` remembers where an app is. */
+const LOCATION_KEEP_MS = 60_000;
+/**
+ * Headers of the request `fetch` takes that are not sent on. Rivet looks at
+ * `host` first, so one that came from a visitor could name another app. The
+ * others are about the visitor's connection, not this one.
+ */
+const DROPPED_HEADERS = [
+	"host",
+	"connection",
+	"content-length",
+	"expect",
+	"keep-alive",
+	"te",
+	"trailer",
+	"transfer-encoding",
+	"upgrade",
+];
 
 function rivetTransport(options: DynamicAppsOptions): Transport {
 	const client: any = createClient({
@@ -218,14 +272,41 @@ export function createDynamicApps(
 		}
 	}
 
+	const locations = new Map<string, { app: App; at: number }>();
+
+	function remember(app: App): App {
+		locations.set(app.id, { app, at: Date.now() });
+		return app;
+	}
+
+	async function locate(id: string): Promise<App> {
+		const known = locations.get(id);
+		if (known && Date.now() - known.at < LOCATION_KEEP_MS) return known.app;
+		return remember(await call<App>(id, "get"));
+	}
+
 	async function releases(id: string): Promise<Release[]> {
 		return call(id, "releases");
 	}
 
 	return {
-		create: (id, config = {}) => call(id, "create", config, true),
-		update: (id, config) => call(id, "update", config),
-		get: (id) => call(id, "get"),
+		async create(id, { experimentalForkFrom: fork, ...config } = {}) {
+			const input: Record<string, unknown> = { ...config };
+			if (fork && "app" in fork) {
+				const source = await call<App>(fork.app, "get");
+				const { namespace, pool } = source;
+				input.experimentalForkFrom = { namespace, pool };
+				// Its code needs the same VM. `env` may hold values that only
+				// the original should have, so that is the caller's to pass.
+				input.vm = { ...source.config.vm, ...config.vm };
+			} else if (fork) {
+				input.experimentalForkFrom = fork;
+			}
+			return remember(await call<App>(id, "create", input, true));
+		},
+		update: async (id, config) =>
+			remember(await call<App>(id, "update", config)),
+		get: async (id) => remember(await call<App>(id, "get")),
 
 		async list() {
 			const ids: string[] = [];
@@ -253,6 +334,7 @@ export function createDynamicApps(
 		},
 
 		async delete(id) {
+			locations.delete(id);
 			await call(id, "delete");
 		},
 
@@ -284,35 +366,43 @@ export function createDynamicApps(
 		activate: (id, releaseId) => call(id, "activate", { id: releaseId }),
 
 		async fetch(id, request) {
-			if (!options.servicesEndpoint) {
+			const app = await locate(id);
+			if (!app.url) {
 				throw new DynamicAppsError(
-					"services_endpoint_missing",
-					"set servicesEndpoint to use fetch",
+					"http_not_configured",
+					"Rivet Services has no domain for apps; set DYNAMIC_APPS_HTTP_URL",
 				);
 			}
 			const url = new URL(request.url);
 			const headers = new Headers(request.headers);
-			// The app never sees a credential: Rivet Services takes this header.
-			headers.set("Authorization", `Bearer ${options.token}`);
-			const body =
-				request.method === "GET" || request.method === "HEAD"
-					? undefined
-					: await request.arrayBuffer();
-			return transport.fetch(
-				`${options.servicesEndpoint.replace(/\/+$/, "")}/dynamic-apps/v1/apps/${encodeURIComponent(id)}/fetch${url.pathname}${url.search}`,
-				{ method: request.method, headers, body, redirect: "manual" },
-			);
+			for (const name of DROPPED_HEADERS) headers.delete(name);
+			// Node unpacks a compressed response and leaves its
+			// `content-encoding`, which breaks the response when it is passed on.
+			headers.set("accept-encoding", "identity");
+			headers.set("x-rivet-target", "pool");
+			headers.set("x-rivet-namespace", app.namespace);
+			headers.set("x-rivet-pool", app.pool);
+			return transport.fetch(`${endpoint}${url.pathname}${url.search}`, {
+				method: request.method,
+				headers,
+				redirect: "manual",
+				signal: request.signal,
+				// The body is sent as it is read, which needs `duplex`.
+				...(request.body && { body: request.body, duplex: "half" }),
+			});
 		},
 
 		actorToken: (id, input) => call(id, "actorToken", input),
 
-		client: (id) =>
-			createClient({
+		client(app) {
+			const known = typeof app === "string" ? locations.get(app)?.app : app;
+			return createClient({
 				endpoint: options.endpoint,
 				token: options.token,
-				namespace: `dynamic-app-${id}`,
-				poolName: APP_POOL,
-			}),
+				namespace: known?.namespace ?? `dynamic-app-${app}`,
+				poolName: known?.pool ?? APP_POOL,
+			});
+		},
 
 		status: (id) => call(id, "status"),
 

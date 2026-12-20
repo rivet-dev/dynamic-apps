@@ -3,9 +3,9 @@ title: "Scaling"
 description: "How an app's nodes start and stop, and the settings of its VMs."
 ---
 
-An app's actors run on a **node**: a VM that runs the app's code. Rivet
-starts and stops nodes for you. An app nobody uses has none, and costs
-nothing to keep.
+An app runs on a **node**: a VM that runs the app's code, with its actors and
+its `fetch`. Rivet starts and stops the node for you. An app nobody uses has
+none, and costs nothing to keep.
 
 ```ts
 import { createDynamicApps } from "@rivet-dev/dynamic-apps";
@@ -13,7 +13,6 @@ import { createDynamicApps } from "@rivet-dev/dynamic-apps";
 const apps = createDynamicApps({
   endpoint: process.env.RIVET_ENDPOINT!,
   token: process.env.RIVET_TOKEN!,
-  servicesEndpoint: process.env.RIVET_SERVICES_ENDPOINT,
 });
 ```
 
@@ -30,30 +29,24 @@ console.log(app.config.vm.memoryMb); // 256
 
 | Setting | Default | Allowed | What it does |
 | --- | --- | --- | --- |
-| `vm.memoryMb` | 128 | 64 to 2,048 | Memory for the JavaScript heap of each VM. |
+| `vm.memoryMb` | 128 | 64 to 2,048 | Memory for the JavaScript heap of the VM. |
 | `vm.network` | `deny` | `allow`, `deny` | Whether the app's code may reach the internet. It can always reach Rivet. |
 
-Changing `vm` or `env` replaces each of the app's nodes: a new node starts
-first, then the old one stops and its actors move over with their state.
+Changing `vm` or `env` replaces the app's node: a new node starts first, then
+the old one stops and its actors move over with their state.
 
 ## How an app scales
 
-1. **From zero.** The first actor call to an idle app starts the node. The
-   call waits for the node, then runs. This is the app's cold start.
-2. **One node.** The app's actors run on that node and share its memory. Set
-   `vm.memoryMb` for the actors you expect to be awake at once.
-3. **More nodes under load (experimental).** When a node holds about 900
-   awake actors, Rivet starts another node, up to four per app. New actors go
-   to the node with the fewest, and no call waits for the new node. The 900
-   is not a limit: a node keeps taking actors while the next one starts.
-4. **To zero.** RivetKit puts an actor to sleep when it has been idle. About
-   a minute after a node's last actor went to sleep, that node stops. An
-   actor wakes with its state on the next call, which starts a node again.
+1. **From zero.** The first request or actor call to an idle app starts the
+   node. It waits for the node, then runs. This is the app's cold start.
+2. **One node.** The app's actors and requests run on that node and share its
+   memory. Set `vm.memoryMb` for what you expect at once.
+3. **To zero.** RivetKit puts an actor to sleep when it has been idle. The
+   node stops about a minute after its last actor went to sleep and its last
+   request, with its `waitUntil` work, finished. The next request or call
+   starts a node again, and actors wake with their state.
 
 Rivet also replaces a node that has run for about a day, the new node first.
-
-HTTP requests do not use the node. They run on separate VMs that start on the
-first request and stop when idle. See [HTTP](/dynamic-apps/docs/http).
 
 ## See what is running
 
@@ -74,5 +67,5 @@ for (const node of status.nodes) {
 | `starting` | A node is starting and none is ready yet. |
 | `running` | A node is ready. |
 
-A node's `state` is `booting`, `ready` or `draining`. `nodes` holds more than
-one node under load, and for a moment while a new node replaces an old one.
+A node's `state` is `booting`, `ready` or `draining`. `nodes` holds two
+for a moment while a new node replaces an old one.

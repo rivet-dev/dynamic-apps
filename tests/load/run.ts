@@ -18,7 +18,6 @@ import * as lt2 from "./lt2.ts";
 import * as lt3 from "./lt3.ts";
 import * as lt4 from "./lt4.ts";
 import * as lt5 from "./lt5.ts";
-import * as lt6 from "./lt6.ts";
 
 const TESTS: Record<
 	string,
@@ -32,13 +31,10 @@ const TESTS: Record<
 	// 300 creations: more than the eight nodes of 32 of the multi-node design held.
 	"lt1-300": { run: (ctx) => lt1.run(ctx, 300) },
 	lt2: { run: (ctx) => lt2.run(ctx) },
-	"lt3-stateless": { run: (ctx) => lt3.run(ctx, "stateless") },
-	"lt3-node": { run: (ctx) => lt3.run(ctx, "node") },
+	lt3: { run: (ctx) => lt3.run(ctx) },
 	lt4: { servicesEnv: lt4.SERVICES_ENV, run: (ctx) => lt4.run(ctx) },
 	// How many awake actors one node runs before it slows down or fails.
 	lt5: { run: (ctx) => lt5.run(ctx) },
-	// A ramp of awake actors past what one node runs, onto more nodes.
-	lt6: { run: (ctx) => lt6.run(ctx) },
 };
 
 const [name, runsArg] = process.argv.slice(2);

@@ -1,5 +1,5 @@
-// Rivet Services stops every VM before it exits: the VMs that serve HTTP
-// first, then the nodes, whose actors sleep.
+// Rivet Services stops every node's VM before it exits, and the nodes' actors
+// sleep first.
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { expect, test } from "vitest";
@@ -9,8 +9,6 @@ import {
 	cleanUp,
 	createApp,
 	fetchApp,
-	plain,
-	services,
 	stack,
 	type TestApp,
 	waitFor,
@@ -20,8 +18,8 @@ import { stackPids, startServices, stopServices } from "./stack.ts";
 /** Between SIGTERM and SIGKILL, Services is given at least this long. */
 const BUDGET_MS = 35_000;
 
-/** Starts one node and one VM that serves HTTP for the app. */
-async function oneNodeAndOneHttpVm({ id, app, namespace }: TestApp) {
+/** Starts the app's node, which then serves an actor and HTTP. */
+async function oneNode({ id, app, namespace }: TestApp) {
 	const counter = appClient(namespace).counter.getOrCreate(["room"]);
 	expect(await counter.increment(1)).toBe(1);
 	expect((await fetchApp(id, "/")).status).toBe(200);
@@ -45,7 +43,7 @@ async function stop(): Promise<number> {
 test("sigterm reaches every vm before services exits", async () => {
 	const fixture = await createApp();
 	try {
-		const counter = await oneNodeAndOneHttpVm(fixture);
+		const counter = await oneNode(fixture);
 
 		let took: number;
 		try {
@@ -55,13 +53,7 @@ test("sigterm reaches every vm before services exits", async () => {
 		}
 		expect(took).toBeLessThan(BUDGET_MS);
 
-		// The VM that served HTTP was told to stop while the app's logs still
-		// took rows.
-		const logs = services["dynamicApps.logs"].getOrCreate([fixture.id]);
-		const rows = plain(await logs.read({ afterSeq: 0 })).rows;
-		const lines = rows.map((row: any) => `${row.source}: ${row.message}`);
-		expect(lines, lines.join("\n")).toContain("http: the http vm got SIGTERM");
-		// The node was told to stop too: its actor's sleep hook ran and saved
+		// The node was told to stop: its actor's sleep hook ran and saved
 		// what it counted, before the process was gone.
 		const info = await waitFor(
 			"the actor to wake on a new node",
@@ -78,7 +70,7 @@ test("sigterm reaches every vm before services exits", async () => {
 test("services exits within the budget when an app ignores sigterm", async () => {
 	const fixture = await createApp({}, "stubborn");
 	try {
-		await oneNodeAndOneHttpVm(fixture);
+		await oneNode(fixture);
 
 		let took: number;
 		try {
@@ -87,12 +79,9 @@ test("services exits within the budget when an app ignores sigterm", async () =>
 			await startServices(stack);
 		}
 		expect(took).toBeLessThan(BUDGET_MS);
-		// It was asked first, and killed when it did not go.
-		const logs = services["dynamicApps.logs"].getOrCreate([fixture.id]);
-		const rows = plain(await logs.read({ afterSeq: 0 })).rows;
-		const lines = rows.map((row: any) => `${row.source}: ${row.message}`);
-		expect(lines, lines.join("\n")).toContain("http: ignoring SIGTERM");
-		// The VM that served HTTP got five seconds and the node fifteen.
+		// It was asked to go, got fifteen seconds and was killed.
+		// What it printed meanwhile is lost: the actor that keeps the app's logs
+		// stops with Services, before the node does.
 		expect(took).toBeGreaterThan(15_000);
 	} finally {
 		await cleanUp(() => fixture.app.delete());

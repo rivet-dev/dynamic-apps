@@ -1,5 +1,5 @@
-//! `dynamicApps.logs [appId]`: the recent output of an app's builds, nodes and
-//! HTTP VMs. It is a window, not a record: old rows are dropped.
+//! `dynamicApps.logs [appId]`: the recent output of an app's builds and
+//! nodes. It is a window, not a record: old rows are dropped.
 
 use std::collections::{BTreeMap, HashMap};
 use std::future::Future;
