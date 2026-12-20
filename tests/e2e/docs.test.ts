@@ -9,7 +9,9 @@ import {
 } from "node:fs";
 import { dirname, join } from "node:path";
 import { afterAll, beforeAll, expect, test, vi } from "vitest";
+import { run as runCommand } from "../../packages/dynamic-apps/src/deploy.ts";
 import {
+	appUrl,
 	cleanUp,
 	fetchApp,
 	type Loose,
@@ -49,7 +51,7 @@ function readPage(name: string): Page {
 			page.files[path.slice("my-app/".length)] = body;
 		} else if (fence === "ts") {
 			page.script += `${body}\n`;
-		} else if (language !== "sh") {
+		} else if (language !== "sh" && language !== "yaml") {
 			throw new Error(`${name}: the sample marked "${fence}" is not run`);
 		}
 	}
@@ -110,7 +112,6 @@ beforeAll(() => {
 	// What the samples read their connection from.
 	process.env.RIVET_ENDPOINT = stack.endpoint;
 	process.env.RIVET_TOKEN = stack.token;
-	process.env.RIVET_SERVICES_ENDPOINT = stack.servicesUrl;
 });
 
 afterAll(async () => {
@@ -127,6 +128,7 @@ test("every page is in the sidebar and has a test here", () => {
 	expect(pages).toEqual([
 		"actors",
 		"deploy",
+		"github-actions",
 		"http",
 		"limitations",
 		"logs",
@@ -216,7 +218,34 @@ test("deploying and releases", async () => {
 test("http", async () => {
 	const { id } = await quickstartApp();
 	const logged = await run("http", { 'my-app"': `${id}"` });
-	expect(logged).toEqual(["200 visit 1", "404"]);
+	expect(logged).toEqual([appUrl(id), "200 visit 1", "app_not_found"]);
+});
+
+test("github actions", async () => {
+	const { id } = await quickstartApp();
+	const logged = await run("github-actions", {
+		'my-app"': `${id}"`,
+		'my-app-preview"': `${id}-preview"`,
+	});
+	expect(logged).toEqual(["true", "hello from my-app"]);
+
+	// The workflows call the command with options it has. What the calls do
+	// is tested in deploy.test.ts.
+	const text = readFileSync(join(PAGES, "github-actions.mdx"), "utf8");
+	const calls = [
+		...text.matchAll(/run: npx --yes @rivet-dev\/dynamic-apps (.*)$/gm),
+	].map(([, args]) => args.replace(/\$\{\{.*?\}\}/g, "7").split(" "));
+	expect(calls).toHaveLength(3);
+	for (const args of calls) {
+		const lines: string[] = [];
+		const output = {
+			log: (line: string) => void lines.push(line),
+			error: (line: string) => void lines.push(line),
+		};
+		// Without a token it stops once it has understood its options.
+		expect(await runCommand(args, {}, output)).toBe(2);
+		expect(lines[0]).toMatch(/^RIVET_ENDPOINT and RIVET_TOKEN are required/);
+	}
 });
 
 test("actors and tokens", async () => {
@@ -253,7 +282,7 @@ test("logs", async () => {
 	const logged = await run("logs", { 'my-app"': `${id}"` });
 
 	clearTimeout(later);
-	expect(logged.some((line) => line.endsWith(" http GET /first"))).toBe(true);
+	expect(logged.some((line) => line.endsWith(" node GET /first"))).toBe(true);
 	expect(logged[logged.length - 1]).toBe("GET /later");
 });
 
@@ -265,5 +294,5 @@ test("limitations", () => {
 		text.indexOf("## Accepted limitations"),
 		text.indexOf("## Other limits"),
 	);
-	expect(accepted.match(/^\d+\. \*\*/gm)).toHaveLength(11);
+	expect(accepted.match(/^\d+\. \*\*/gm)).toHaveLength(10);
 });
