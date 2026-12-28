@@ -1,109 +1,135 @@
 ---
 title: "Quickstart"
-description: "Generate a backend, deploy it, and serve it through agentOS."
-skill: true
+description: "Deploy a RivetKit app from its source files, send it a request, and call one of its actors."
 ---
 
-import ExampleLinkBar from "@/components/docs/ExampleLinkBar.astro";
+Dynamic Apps runs apps you did not write ahead of time, such as apps your
+users or an LLM generate. You give Rivet an app's source files. Rivet builds
+them, runs the app in an isolated VM, gives it a URL, and scales it to zero when
+nobody uses it.
 
-import { Hosting } from "@/components/docs/Hosting";
-import ArchitectureDiagram from "./_architecture-diagram.astro";
+An app is an ordinary [RivetKit](https://rivet.dev/docs/actors) project. It
+needs no changes to run here.
 
-<ExampleLinkBar href="https://github.com/rivet-dev/dynamic-apps/tree/main/examples/apps-hello-world" />
+## 1. Install
 
-<ArchitectureDiagram />
-
-## Quickstart
-
-<Steps>
-
-<Step title="Install">
-
-Use Node.js 22 or newer:
+Use Node.js 22 or newer on your server.
 
 ```sh
-npm add @rivet-dev/dynamic-apps @hono/node-server hono
-npm add --save-dev tsx
-npm pkg set type=module
+npm add @rivet-dev/dynamic-apps rivetkit
 ```
 
-</Step>
+## 2. Write an app
 
-<Step title="Set up the router">
+This app has one actor, and a `fetch` function that answers HTTP.
 
-Mount the private Rivet callback separately from application traffic. The
-callback lets Rivet reach your server to manage deployments. Ordinary app
-requests are served by `appsRouter` through agentOS. Generated app code only
-exports a Fetch handler; it does not create its own listener.
-
-<CodeSnippet file="examples/apps-hello-world/src/server.ts" title="src/server.ts" />
-
-Run the server normally:
-
-```sh
-npx tsx src/server.ts
+```json my-app/package.json
+{
+  "name": "my-app",
+  "private": true,
+  "type": "module",
+  "dependencies": {
+    "rivetkit": "^3.0.0"
+  }
+}
 ```
 
-</Step>
+```ts my-app/src/index.ts
+import { actor, setup } from "rivetkit";
 
-<Step title="Generate and deploy">
-
-An LLM writes the app as a set of files. Pass the [skills](/dynamic-apps/docs/generate)
-from `@rivet-dev/dynamic-apps` as the system prompt so the model knows the
-supported project layout:
-
-```ts
-import { anthropic } from "@ai-sdk/anthropic";
-import { rivetActorsSkill, webServerSkill } from "@rivet-dev/dynamic-apps";
-import { generateObject } from "ai";
-import { z } from "zod";
-
-const { object } = await generateObject({
-  model: anthropic("claude-sonnet-5"),
-  // Skills teach the model the supported project layout.
-  system: [webServerSkill, rivetActorsSkill].join("
-
-"),
-  schema: z.object({ files: z.record(z.string(), z.string()) }),
-  prompt: "Build a team board.",
+const counter = actor({
+  state: { count: 0 },
+  actions: {
+    increment: (c, by: number = 1) => {
+      c.state.count += by;
+      c.broadcast("count", c.state.count);
+      return c.state.count;
+    },
+  },
 });
 
-const { files } = object;
+export const registry = setup({
+  use: { counter },
+  async fetch(request, ctx) {
+    const { pathname } = new URL(request.url);
+    console.log(request.method, pathname);
+    if (pathname === "/visits") {
+      const visits = await ctx.client.counter
+        .getOrCreate(["visits"])
+        .increment(1);
+      return new Response(`visit ${visits}`);
+    }
+    return new Response("hello from my-app");
+  },
+});
+registry.start();
 ```
 
-[View the complete AI App Builder example](https://github.com/rivet-dev/dynamic-apps/tree/main/examples/apps-ai-builder).
+## 3. Create the app and deploy it
 
-Pass the generated files to `deployApp()`. This can be called by an agent, an
-upload endpoint, or another trusted control-plane process.
+Run this on your server. `endpoint` and `token` come from your Rivet project.
 
 ```ts
-import { deployApp } from "@rivet-dev/dynamic-apps";
+import { readFile } from "node:fs/promises";
+import { createDynamicApps } from "@rivet-dev/dynamic-apps";
 
-await deployApp({
-  appId: "team-board",
-  files,
+const apps = createDynamicApps({
+  endpoint: process.env.RIVET_ENDPOINT!,
+  token: process.env.RIVET_TOKEN!,
 });
+
+await apps.create("my-app");
+
+const release = await apps.deploy("my-app", {
+  source: {
+    "package.json": await readFile("my-app/package.json"),
+    "src/index.ts": await readFile("my-app/src/index.ts"),
+  },
+});
+console.log(release.status); // active
 ```
 
-Save this as `src/deploy.ts` and run it:
+`deploy` installs the app's dependencies, bundles it, and returns when the new
+release serves the app. The first build of an app takes a minute or two.
 
-```sh
-npx tsx src/deploy.ts
+To deploy from a repository instead, see
+[GitHub Actions](/dynamic-apps/docs/github-actions).
+
+## 4. Send it a request
+
+```ts
+const response = await apps.fetch(
+  "my-app",
+  new Request("https://example.com/"),
+);
+console.log(await response.text()); // hello from my-app
 ```
 
-</Step>
+The first request starts the app's node, a VM that runs the app, and waits for
+it. The app also has a public URL, `(await apps.get("my-app")).url`. See
+[HTTP](/dynamic-apps/docs/http).
 
-<Step title="Visit the app">
+## 5. Call an actor
 
-Open `http://localhost:3000/apps/team-board/`. The bare
-`/apps/team-board` path redirects to its trailing-slash form.
+```ts
+const client = apps.client("my-app");
+const count = await client.counter.getOrCreate(["room-1"]).increment(1);
+console.log(count); // 1
+```
 
-</Step>
+Actors run on the same node as `fetch`. See
+[Actors and Tokens](/dynamic-apps/docs/actors) to reach actors from a browser.
 
-<Step title="Deploy the host">
+## 6. Read its logs
 
-<Hosting product="dynamic-apps" />
+```ts
+for await (const row of apps.logs("my-app")) {
+  console.log(row.source, row.message);
+}
+```
 
-</Step>
+## Next steps
 
-</Steps>
+- [Deploying and Releases](/dynamic-apps/docs/deploy): roll back, and reuse a build in another app.
+- [Scaling](/dynamic-apps/docs/scaling): how an app's node starts and stops.
+- [Limitations](/dynamic-apps/docs/limitations): what Dynamic Apps does not do yet.

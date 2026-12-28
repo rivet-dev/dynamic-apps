@@ -1,0 +1,18 @@
+[workspace]
+members = ["crates/dynamic-apps"]
+resolver = "2"
+
+[workspace.package]
+version = "0.0.1"
+edition = "2021"
+rust-version = "1.99"
+license = "Apache-2.0"
+repository = "https://github.com/rivet-dev/dynamic-apps"
+
+[workspace.dependencies]
+# The exact RivetKit that Rivet Services builds, so `Registry` is one type there.
+rivetkit = { git = "https://github.com/rivet-dev/rivet", tag = "v3.0.0" }
+rivetkit-client = { git = "https://github.com/rivet-dev/rivet", tag = "v3.0.0" }
+rivet-error = { git = "https://github.com/rivet-dev/rivet", tag = "v3.0.0" }
+# Local only: the package format comes from the agentOS checkout beside this one.
+agentos-vfs-core = { path = "../agentos/crates/vfs-core" }

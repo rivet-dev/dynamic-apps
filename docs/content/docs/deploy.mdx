@@ -1,92 +1,147 @@
 ---
-title: "Deploy"
-description: "Deploy a directory or generated files with deployApp() and repair failed builds."
-skill: true
+title: "Deploying and Releases"
+description: "Build an app's source into a release, roll back, and reuse a release in another app."
 ---
 
-`deployApp()` publishes an app's files as a new release.
+A **release** is one build of an app's source. Releases never change. One
+release of an app is **active**: it answers HTTP and runs the app's actors.
 
-## Getting started
-
-Deploy a local application directory:
+The samples on this page continue from the [Quickstart](/dynamic-apps/docs/quickstart).
 
 ```ts
-await deployApp({
-  appId: "hello-world",
-  source: new URL("./app/", import.meta.url),
+import { createDynamicApps, DynamicAppsError } from "@rivet-dev/dynamic-apps";
+
+const apps = createDynamicApps({
+  endpoint: process.env.RIVET_ENDPOINT!,
+  token: process.env.RIVET_TOKEN!,
 });
 ```
 
-Or pass a complete generated application tree:
+## Deploy from source
+
+Pass the app's files as an object of path to content. Content is a string or a
+`Uint8Array`.
 
 ```ts
-await deployApp({
-  appId: "generated-app",
-  files: {
+const second = await apps.deploy("my-app", {
+  source: {
     "package.json": JSON.stringify({
-      private: true,
+      name: "my-app",
       type: "module",
-      main: "index.js",
+      dependencies: { rivetkit: "^3.0.0" },
     }),
     "index.js": `
-      export default {
-        fetch() {
-          return new Response("hello");
-        },
-      };
+      import { setup } from "rivetkit";
+
+      setup({
+        use: {},
+        fetch: () => new Response("hello from the second release"),
+      }).start();
     `,
   },
 });
+console.log(second.status); // active
 ```
 
-## Bundle requirements
+`deploy` returns when the release is active. Rivet builds the source in a VM:
+it installs the dependencies in `package.json` from npm and bundles the app
+into one file. TypeScript needs no build step of your own.
 
-An app needs two things:
+- **The entry file** is `exports` or `main` in `package.json`, or else
+  `src/index.ts` or `index.ts`. `.mjs` and `.js` work too.
+- **A release's id** comes from its source. Deploying the same files again
+  gives the same release and does not build twice.
+- **Build output** goes to the app's [logs](/dynamic-apps/docs/logs) with the
+  source `build`.
 
-- A `package.json`.
-- An entrypoint that default-exports a `fetch` handler.
+## When a build fails
 
-Dynamic Apps owns the HTTP listener. Application code must not call `serve()`,
-`listen()`, or `registry.start()`.
-
-With Hono, export the app directly:
-
-```ts
-import { Hono } from "hono";
-
-const app = new Hono();
-app.get("/", (c) => c.json({ ok: true }));
-
-export default app;
-```
-
-## Build and repair loop
-
-`deployApp()` rejects with bounded build diagnostics when generated source does
-not compile. Feed those diagnostics back to the generator and try again:
+`deploy` throws a `DynamicAppsError` with a `code` and a `message`. The active
+release keeps serving.
 
 ```ts
-for (let attempt = 0; attempt < 3; attempt++) {
-  try {
-    await deployApp({ appId: "generated-app", files });
-    break;
-  } catch (error) {
-    if (attempt === 2) throw error;
-    files = await repairWithAgent(files, String(error));
-  }
+try {
+  await apps.deploy("my-app", { source: { "package.json": "{}" } });
+} catch (error) {
+  if (!(error instanceof DynamicAppsError)) throw error;
+  console.log(error.code); // entry_not_found
 }
 ```
 
-A failed build never replaces the active release. A successful call resolves
-only after the new release is persisted and activated. Activation is
-all-or-nothing and rolls out instantly: warm VMs load the new release on the
-next request.
+| Code | Meaning |
+| --- | --- |
+| `invalid_source`, `invalid_package_json` | A file path or `package.json` is not valid. |
+| `entry_not_found` | The source has no entry file. |
+| `source_too_large`, `too_many_files`, `too_many_dependencies` | The source is over a [limit](#limits). |
+| `install_failed` | `npm install` failed. The message ends with npm's output. |
+| `bundle_failed` | The app's code did not bundle. The message ends with the error. |
+| `native_addon_unsupported` | A dependency ships a native addon. |
+| `artifact_too_large` | The built app is over 64 MiB. |
+| `build_interrupted` | Rivet restarted during the build. Deploy again. |
+| `build_failed` | The build failed for another reason. The message says why. |
+| `deploy_timeout` | The release was not active after 10 minutes. |
 
-## Configuration
+## List releases and roll back
 
-| Option | Default | Meaning |
-| --- | --- | --- |
-| `createNamespace` | `true` | Set `false` to disable namespace provisioning entirely. Unset keeps the default. Apps that use `rivetkit` require a namespace |
+`releases` lists an app's releases, newest first. `activate` makes any built
+release the active one, which is how you roll back.
 
-See [Connect to Rivet](/dynamic-apps/docs/connect) for credentials and
-namespace setup.
+```ts
+const releases = await apps.releases("my-app");
+for (const release of releases) {
+  console.log(release.id, release.status, release.sizeBytes);
+}
+
+const first = releases[releases.length - 1];
+await apps.activate("my-app", first.id);
+```
+
+A release's `status` is `building`, `built`, `active` or `failed`.
+
+When the active release changes, the app's node is replaced: a new node starts
+first, then the old one finishes its requests and stops, and its actors move
+over with their state. An actor's `onSleep` hook runs before it moves. An app
+with no node running starts its next one with the new release.
+
+An app keeps its newest 20 releases. Older ones are removed, never the active
+one.
+
+## Reuse a release in another app
+
+Deploy `from` another app's release to run the same build without building it
+again. Use it to promote a release from a staging app to a production app.
+
+```ts
+await apps.create("my-app-production");
+const promoted = await apps.deploy("my-app-production", {
+  from: { app: "my-app", release: first.id },
+});
+console.log(promoted.id === first.id); // true
+```
+
+## Environment variables
+
+Set an app's environment with `create` or `update`. Every process of the app
+gets the values.
+
+```ts
+await apps.update("my-app-production", {
+  env: { LOG_LEVEL: "info" },
+});
+```
+
+`update` replaces the whole `env` object when you pass one, and replaces
+the app's node with one that has the new values. Values are plain
+text that anyone with your token can read back, so do not put secrets in them. Names that start with
+`RIVET`, and `NODE_ENV`, are reserved.
+
+## Limits
+
+| Limit | Value |
+| --- | --- |
+| Source size | 4 MiB |
+| Source files | 2,000 |
+| Dependencies in `package.json` | 256 |
+| Built app | 64 MiB |
+| Releases kept per app | 20 |
+| Environment | 32 KiB |

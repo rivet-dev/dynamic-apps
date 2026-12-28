@@ -1,0 +1,11 @@
+{
+	"extends": "../../tsconfig.base.json",
+	"compilerOptions": {
+		"noEmit": true,
+		"allowImportingTsExtensions": true,
+		"paths": {
+			"@rivet-dev/dynamic-apps": ["../../packages/dynamic-apps/src/index.ts"]
+		}
+	},
+	"include": ["*.ts"]
+}

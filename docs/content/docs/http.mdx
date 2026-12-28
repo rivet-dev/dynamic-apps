@@ -1,0 +1,93 @@
+---
+title: "HTTP"
+description: "Answer HTTP with a fetch function, on the app's public URL or through your own server."
+---
+
+An app answers HTTP with the `fetch` function it passes to `setup`, as in the
+[Quickstart](/dynamic-apps/docs/quickstart). Each app has a public URL.
+
+```ts
+import { createDynamicApps } from "@rivet-dev/dynamic-apps";
+
+const apps = createDynamicApps({
+  endpoint: process.env.RIVET_ENDPOINT!,
+  token: process.env.RIVET_TOKEN!,
+});
+
+const { url } = await apps.get("my-app");
+console.log(url); // https://my-app.example.app
+```
+
+**Anyone can call this URL.** Rivet does not check who is asking, so an app
+that is not public must check it in its `fetch`. Standard features of the web
+platform work: streamed bodies, server-sent events and
+[WebSockets](https://rivet.dev/docs/http-handlers#websockets).
+
+## Write the handler
+
+`fetch` takes a `Request` and returns a `Response`. Its second argument has a
+`client` for the app's actors, and `waitUntil` for work that goes on after the
+response. A [Hono](https://hono.dev) app works as it is: pass
+`setup({ use, fetch: app.fetch })`. A server that listens on a port, such as
+Express, does not work.
+
+`fetch` and the actors run on the app's node, which stops when the app is
+idle. Keep state in actors and not in memory.
+
+## Call an app from your server
+
+`apps.fetch(id, request)` sends a `Request` to an app and returns its
+`Response`, with no DNS lookup of the app's domain. Use it to serve an app
+under a path of your own site:
+
+```ts
+async function handle(request: Request): Promise<Response> {
+  const userId = request.headers.get("x-session-user"); // Use your own auth.
+  if (!userId) return new Response("sign in first", { status: 401 });
+
+  // The app sees the path and query of the request you pass.
+  const url = new URL(request.url);
+  url.pathname = url.pathname.replace(/^\/apps\/my-app/, "") || "/";
+
+  const forwarded = new Request(url, request);
+  forwarded.headers.set("x-user-id", userId);
+  return apps.fetch("my-app", forwarded);
+}
+
+const response = await handle(
+  new Request("https://example.com/apps/my-app/visits", {
+    headers: { "x-session-user": "user-1" },
+  }),
+);
+console.log(response.status, await response.text()); // 200 visit 1
+```
+
+The app's own URL stays open to everyone, so this check does not protect the
+app by itself. An app that trusts a header such as `x-user-id` must also check
+that your server sent it, for example with a signature.
+
+The app gets the request's method, path, query, headers and body, except
+`Host`.
+
+## Errors Rivet returns
+
+When the app answers, you get the app's status code. Rivet itself answers in
+these cases:
+
+| Status | Meaning |
+| --- | --- |
+| 404 | No app has this URL, or the app has no `fetch`. |
+| 500 | The app's `fetch` threw an error. |
+| 503 | The app was deleted, has no active release, or its node did not start. |
+| 504 | The app did not start its response within 60 seconds. |
+
+`apps.fetch` throws a `DynamicAppsError` with the code `app_not_found` when
+there is no such app:
+
+```ts
+try {
+  await apps.fetch("no-such-app", new Request("https://example.com/"));
+} catch (error) {
+  console.log((error as { code: string }).code); // app_not_found
+}
+```

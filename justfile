@@ -1,14 +1,11 @@
-[group('release')]
-release VERSION TAG='auto' REF='main':
-    gh workflow run .github/workflows/publish.yml \
-    	--ref "{{ REF }}" \
-    	--field version="{{ VERSION }}" \
-    	--field dist_tag="{{ TAG }}"
+default:
+    @just --list
 
-[group('release')]
-preview-publish VERSION REF:
-    just release "{{ VERSION }}" preview "{{ REF }}"
+install:
+    pnpm install
 
-[group('release')]
-release-preview VERSION REF:
-    just preview-publish "{{ VERSION }}" "{{ REF }}"
+# Checks the Rust crate the way CI would.
+check:
+    cargo fmt --check
+    cargo clippy --locked --all-targets -- -D warnings
+    cargo test --locked

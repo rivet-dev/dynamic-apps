@@ -1,0 +1,47 @@
+---
+title: "Limitations"
+description: "What Dynamic Apps does not do yet, and the limits to design around."
+---
+
+Dynamic Apps is new. These are the limitations we know about and accept for
+now.
+
+## Accepted limitations
+
+1. **No secrets.** An app's `env` values are plain text, and anyone with your
+   Rivet token can read them back. Do not put credentials in them.
+2. **App code cannot call your server through Rivet.** There are no host
+   functions. An app that needs your API calls it over the network, with
+   `vm.network` set to `allow`.
+3. **One node per app.** An app's actors and requests share the memory and
+   CPU of one VM. Rivet adds no node under load, and does not limit how many
+   actors the node takes. Set `vm.memoryMb` for what you expect at once.
+4. **An app's URL is public.** Rivet checks no caller and limits no request
+   rate. An app that is not public must check its callers itself.
+5. **Cold starts.** The first request or actor call to an idle app waits for a
+   node to start.
+6. **No HTTP server of your own.** An app answers HTTP only with the `fetch` it
+   passes to `setup`. A server that listens on a port gets no requests.
+7. **A node that cannot run actors is not detected.** If an app's code starts
+   but its actors fail to start, Rivet keeps sending actors to that node.
+8. **Rivet updates move actors.** When Rivet Services is updated, every
+   app's actors sleep and wake on a new node. State is kept and `onSleep`
+   runs. Connections reconnect. Lines an app prints while it stops
+   can be missing from its logs.
+9. **No CPU limit per VM.** `vm.memoryMb` is the only resource setting.
+10. **Logs are best effort.** An app keeps a capped window of recent rows, and
+    lines past a VM's rate limit are dropped. See [Logs](/dynamic-apps/docs/logs).
+
+## Other limits
+
+- **Static files are served by the app.** There is no separate asset hosting
+  yet. Ship files in the app's source and serve them from its `fetch`.
+- **Native addons are not supported.** A build fails when a dependency ships
+  one.
+- **App ids** are 1 to 48 characters of `a-z`, `0-9` and `-`, and do not start
+  or end with `-`. Two apps cannot have the same id, and the id of a deleted app
+  can be used again.
+- **Actor tokens last at most 24 hours.**
+- **Source, build and log sizes are capped.** See
+  [Deploying and Releases](/dynamic-apps/docs/deploy#limits) and
+  [Logs](/dynamic-apps/docs/logs#limits).

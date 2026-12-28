@@ -1,0 +1,126 @@
+---
+title: "GitHub Actions"
+description: "Deploy a repository as an app on every push, and give each pull request a preview."
+---
+
+The `dynamic-apps` command deploys the files of a repository as an app.
+It creates the app on its first run, so there is nothing to set up but two
+[secrets](https://docs.github.com/actions/security-for-github-actions/security-guides/using-secrets-in-github-actions):
+
+- `RIVET_ENDPOINT`, your Rivet endpoint.
+- `RIVET_TOKEN`, your Rivet token. It can change and delete every app, so only
+  let people you trust change the workflows.
+
+## Deploy on push
+
+```yaml
+# .github/workflows/deploy.yml
+name: Deploy
+on:
+  push:
+    branches: [main]
+concurrency: deploy
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    environment:
+      name: production
+      url: ${{ steps.deploy.outputs.url }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - id: deploy
+        run: npx --yes @rivet-dev/dynamic-apps deploy --app my-app
+        env:
+          RIVET_ENDPOINT: ${{ secrets.RIVET_ENDPOINT }}
+          RIVET_TOKEN: ${{ secrets.RIVET_TOKEN }}
+```
+
+- **What is sent:** the files git tracks in the folder. Pass `--dir` for an app
+  that is not at the top of the repository. Rivet installs the dependencies, so
+  the job does not need to.
+- **When a build fails,** the job fails with the build's error, and the app
+  keeps serving its last release.
+- **Step outputs:** `url` and `release`.
+
+The command does not change the app's settings. Set `env` and `vm` once with
+[`update`](/dynamic-apps/docs/deploy#environment-variables).
+
+## Preview each pull request (experimental)
+
+A preview is an app that starts with a **copy of another app's actors and
+data**. What it writes never reaches the original. This workflow makes one for
+each pull request and deletes it when the pull request closes.
+
+```yaml
+# .github/workflows/preview.yml
+name: Preview
+on:
+  pull_request:
+    types: [opened, reopened, synchronize, closed]
+concurrency: preview-${{ github.event.number }}
+jobs:
+  preview:
+    runs-on: ubuntu-latest
+    env:
+      RIVET_ENDPOINT: ${{ secrets.RIVET_ENDPOINT }}
+      RIVET_TOKEN: ${{ secrets.RIVET_TOKEN }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - if: github.event.action != 'closed'
+        run: npx --yes @rivet-dev/dynamic-apps deploy --app my-app-pr-${{ github.event.number }} --experimental-fork-app my-app
+      - if: github.event.action == 'closed'
+        run: npx --yes @rivet-dev/dynamic-apps delete --app my-app-pr-${{ github.event.number }}
+```
+
+Before you use it, know that:
+
+- **A preview holds real data, and its URL is public.** Copy a staging app when
+  the data is private.
+- **Copied actors act on the world again.** An actor that is called in the
+  preview also resumes its schedules and queues, and may send an email or charge a
+  card a second time. Check `c.namespace` before such work.
+- **`env` is not copied.** Pass values that are safe for a preview with
+  `update`. The `vm` settings are copied.
+- **The copy is made once,** when the preview is created. Later pushes keep the
+  preview's data. An actor's changes from the last second before the copy can be
+  missing.
+- **It deletes itself** a week after its last deploy, in case the workflow does
+  not.
+- **The original cannot be deleted** while it has previews.
+- Pull requests from forks get no secrets, so they get no preview. Do not
+  change the trigger to `pull_request_target`, which would give your token to
+  their code.
+
+From your own code, pass `experimentalForkFrom` to `create`:
+
+```ts
+import { createDynamicApps } from "@rivet-dev/dynamic-apps";
+
+const apps = createDynamicApps({
+  endpoint: process.env.RIVET_ENDPOINT!,
+  token: process.env.RIVET_TOKEN!,
+});
+
+const preview = await apps.create("my-app-preview", {
+  experimentalForkFrom: { app: "my-app" },
+});
+console.log(preview.experimentalPreview !== undefined); // true
+
+const { activeRelease } = await apps.get("my-app");
+await apps.deploy("my-app-preview", {
+  from: { app: "my-app", release: activeRelease! },
+});
+const response = await apps.fetch(
+  "my-app-preview",
+  new Request("https://example.com/"),
+);
+console.log(await response.text()); // hello from my-app
+
+await apps.delete("my-app-preview");
+```
