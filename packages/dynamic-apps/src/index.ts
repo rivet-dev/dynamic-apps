@@ -212,6 +212,9 @@ const DROPPED_HEADERS = [
 	"trailer",
 	"transfer-encoding",
 	"upgrade",
+	"x-rivet-target",
+	"x-rivet-namespace",
+	"x-rivet-pool",
 ];
 
 function rivetTransport(options: DynamicAppsOptions): Transport {
@@ -379,10 +382,8 @@ export function createDynamicApps(
 			// Node unpacks a compressed response and leaves its
 			// `content-encoding`, which breaks the response when it is passed on.
 			headers.set("accept-encoding", "identity");
-			headers.set("x-rivet-target", "pool");
-			headers.set("x-rivet-namespace", app.namespace);
-			headers.set("x-rivet-pool", app.pool);
-			return transport.fetch(`${endpoint}${url.pathname}${url.search}`, {
+			const target = `${endpoint}/fetch/${encodeURIComponent(app.namespace)}/${encodeURIComponent(app.pool)}${url.pathname}${url.search}`;
+			return transport.fetch(target, {
 				method: request.method,
 				headers,
 				redirect: "manual",

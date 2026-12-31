@@ -1,33 +1,37 @@
 use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::Mutex;
 
+use anyhow::anyhow;
 use serde_json::Value;
 
 use super::*;
 use crate::engine::PoolNode;
+use crate::DEFAULT_SUPERVISOR_POOL;
 
-pub(crate) fn error_code(error: &anyhow::Error) -> String {
+fn error_code(error: &anyhow::Error) -> String {
 	let error = rivet_error::RivetError::extract(error);
 	format!("{}.{}", error.group(), error.code())
 }
 
 /// An Engine that records what it was asked.
 #[derive(Default)]
-pub(crate) struct StubEngine {
-	pub(crate) calls: Mutex<Vec<String>>,
-	pub(crate) pools: Mutex<Vec<PoolConfig>>,
-	pub(crate) tokens: Mutex<Vec<TokenRequest>>,
+struct StubEngine {
+	calls: Mutex<Vec<String>>,
+	pools: Mutex<Vec<PoolConfig>>,
+	tokens: Mutex<Vec<TokenRequest>>,
 	/// The keys the Engine lists as connected nodes.
-	pub(crate) connected: Mutex<Vec<String>>,
-	/// The keys the Engine still lists, of nodes that lost their connection.
-	pub(crate) disconnected: Mutex<Vec<String>>,
+	connected: Mutex<Vec<String>>,
+	/// The keys the Engine lists as booting (not yet connected) nodes.
+	disconnected: Mutex<Vec<String>>,
+	/// The keys the Engine lists as stopping/draining nodes.
+	stopping: Mutex<Vec<String>>,
 	/// How many more times the Engine refuses to delete a namespace, as it
 	/// does while a node of it is connected.
-	pub(crate) delete_refusals: Mutex<u32>,
+	delete_refusals: Mutex<u32>,
 	/// The names that belong to namespaces that are gone.
-	pub(crate) taken: Mutex<Vec<String>>,
+	taken: Mutex<Vec<String>>,
 	/// Whether the namespace has a live fork.
-	pub(crate) forked: Mutex<bool>,
+	forked: Mutex<bool>,
 }
 
 impl StubEngine {
@@ -35,8 +39,12 @@ impl StubEngine {
 		self.calls.lock().unwrap().push(call.into());
 	}
 
-	pub(crate) fn calls(&self) -> Vec<String> {
+	fn calls(&self) -> Vec<String> {
 		self.calls.lock().unwrap().clone()
+	}
+
+	fn pools(&self) -> Vec<PoolConfig> {
+		self.pools.lock().unwrap().clone()
 	}
 }
 
@@ -75,20 +83,21 @@ impl Engine for StubEngine {
 
 	async fn list_pool_nodes(&self, _namespace: &str, _pool: &str) -> Result<Vec<PoolNode>> {
 		self.called("list_pool_nodes");
-		let listed = |keys: &Mutex<Vec<String>>, connected: bool| {
+		let listed = |keys: &Mutex<Vec<String>>, connected: bool, stopping: bool| {
 			keys.lock()
 				.unwrap()
 				.iter()
 				.map(|key| PoolNode {
 					key: key.clone(),
 					connected,
-					stopping: false,
+					stopping,
 				})
 				.collect::<Vec<_>>()
 		};
 		Ok([
-			listed(&self.connected, true),
-			listed(&self.disconnected, false),
+			listed(&self.connected, true, false),
+			listed(&self.disconnected, false, false),
+			listed(&self.stopping, true, true),
 		]
 		.concat())
 	}
@@ -131,13 +140,13 @@ impl Engine for StubEngine {
 
 /// Release actors that never build: a test says how each build ended.
 #[derive(Default)]
-pub(crate) struct StubReleases {
-	pub(crate) calls: Mutex<Vec<String>>,
-	pub(crate) releases: Mutex<BTreeMap<(String, String), Release>>,
+struct StubReleases {
+	calls: Mutex<Vec<String>>,
+	releases: Mutex<BTreeMap<(String, String), Release>>,
 }
 
 impl StubReleases {
-	pub(crate) fn set(&self, app_id: &str, release_id: &str, release: Release) {
+	fn set(&self, app_id: &str, release_id: &str, release: Release) {
 		self.releases
 			.lock()
 			.unwrap()
@@ -203,64 +212,7 @@ impl Releases for StubReleases {
 	}
 }
 
-/// One call to a VM actor.
-#[derive(Debug, Clone)]
-pub(crate) struct VmCall {
-	pub(crate) key: Vec<String>,
-	/// The config the VM is created with when it does not exist.
-	pub(crate) config: Option<Value>,
-	pub(crate) action: String,
-	pub(crate) input: Value,
-}
-
-/// VMs that record every call and answer each from `answer`.
-pub(crate) struct StubVms {
-	pub(crate) calls: Mutex<Vec<VmCall>>,
-	#[allow(clippy::type_complexity)]
-	pub(crate) answer: Box<dyn Fn(&VmCall) -> Result<Value> + Send + Sync>,
-}
-
-impl Default for StubVms {
-	fn default() -> Self {
-		Self::new(|_| Ok(json!({})))
-	}
-}
-
-impl StubVms {
-	pub(crate) fn new(answer: impl Fn(&VmCall) -> Result<Value> + Send + Sync + 'static) -> Self {
-		Self {
-			calls: Mutex::new(Vec::new()),
-			answer: Box::new(answer),
-		}
-	}
-
-	pub(crate) fn calls(&self) -> Vec<VmCall> {
-		self.calls.lock().unwrap().clone()
-	}
-}
-
-#[async_trait]
-impl Vms for StubVms {
-	async fn call(
-		&self,
-		key: &[String],
-		config: Option<&Value>,
-		action: &str,
-		input: Value,
-	) -> Result<Value> {
-		let call = VmCall {
-			key: key.to_vec(),
-			config: config.cloned(),
-			action: action.to_owned(),
-			input,
-		};
-		let answer = (self.answer)(&call);
-		self.calls.lock().unwrap().push(call);
-		answer
-	}
-}
-
-pub(crate) struct MemStore(pub(crate) Mutex<AppState>);
+struct MemStore(Mutex<AppState>);
 
 impl Store for MemStore {
 	fn get(&self) -> AppState {
@@ -273,94 +225,56 @@ impl Store for MemStore {
 }
 
 /// One app with stubs for everything it calls and a clock the test moves.
-pub(crate) struct Harness {
-	pub(crate) engine: Arc<StubEngine>,
-	pub(crate) releases: Arc<StubReleases>,
-	pub(crate) vms: Arc<StubVms>,
-	pub(crate) clock: Arc<AtomicI64>,
-	/// How often the app waited, which moves the clock by the wait.
-	pub(crate) pauses: Arc<AtomicI64>,
-	/// Called after each wait with how many there have been.
-	pub(crate) on_pause: OnPause,
-	pub(crate) deps: Deps,
-	pub(crate) store: Arc<MemStore>,
+struct Harness {
+	engine: Arc<StubEngine>,
+	releases: Arc<StubReleases>,
+	clock: Arc<AtomicI64>,
+	deps: Deps,
+	store: Arc<MemStore>,
 	change: tokio::sync::Mutex<()>,
-	stepping: tokio::sync::Mutex<()>,
-	scaling: tokio::sync::Mutex<i64>,
 }
 
-pub(crate) type OnPause = Arc<Mutex<Option<Box<dyn Fn(i64) + Send + Sync>>>>;
-
 impl Harness {
-	pub(crate) fn new() -> Self {
-		Self::with_vms(StubVms::default())
-	}
-
-	pub(crate) fn with_vms(vms: StubVms) -> Self {
+	fn new() -> Self {
 		let engine = Arc::new(StubEngine::default());
 		let releases = Arc::new(StubReleases::default());
-		let vms = Arc::new(vms);
 		let clock = Arc::new(AtomicI64::new(1_000_000));
 		let now = clock.clone();
-		let pauses = Arc::new(AtomicI64::new(0));
-		let on_pause = OnPause::default();
-		let (paused_clock, paused, after_pause) = (clock.clone(), pauses.clone(), on_pause.clone());
 		Self {
 			deps: Deps {
 				engine: engine.clone(),
-				vms: vms.clone(),
 				releases: releases.clone(),
-				services_url: "http://services.test/".to_owned(),
-				engine_endpoint: "http://engine.test:6420".to_owned(),
+				supervisor_pool: DEFAULT_SUPERVISOR_POOL.to_owned(),
 				release_url: Arc::new(|digest| Ok(format!("http://store.test/{digest}"))),
-				node_idle_exit_ms: 60_000,
-				node_replace_age_ms: crate::DEFAULT_NODE_REPLACE_AGE_MS as i64,
 				http: Some(AppHttp::parse("https://apps.test").unwrap()),
 				fork_namespaces: Vec::new(),
 				preview_ttl_ms: 1_000,
 				now_ms: Arc::new(move || now.load(Ordering::SeqCst)),
-				pause: Arc::new(move |ms| {
-					paused_clock.fetch_add(ms, Ordering::SeqCst);
-					let count = paused.fetch_add(1, Ordering::SeqCst) + 1;
-					if let Some(after_pause) = after_pause.lock().unwrap().as_ref() {
-						after_pause(count);
-					}
-					// Other requests of the test get their turn, as they do
-					// while a real wait lasts.
-					Box::pin(tokio::task::yield_now())
-				}),
 			},
 			engine,
 			releases,
-			vms,
 			clock,
-			pauses,
-			on_pause,
 			store: Arc::new(MemStore(Mutex::new(AppState::default()))),
 			change: tokio::sync::Mutex::new(()),
-			stepping: tokio::sync::Mutex::new(()),
-			scaling: tokio::sync::Mutex::new(0),
 		}
 	}
 
-	pub(crate) fn app(&self) -> App<'_> {
+	fn app(&self) -> App<'_> {
 		App {
 			app_id: "acme",
 			deps: &self.deps,
 			store: &*self.store,
 			change: &self.change,
-			stepping: &self.stepping,
-			scaling: &self.scaling,
 		}
 	}
 
-	pub(crate) fn state(&self) -> AppState {
+	fn state(&self) -> AppState {
 		self.store.get()
 	}
 
 	/// Deploys a source that differs by `name`, ends its build as `built`
 	/// says, and returns the release's id.
-	pub(crate) async fn deploy(&self, name: &str, built: bool) -> String {
+	async fn deploy(&self, name: &str, built: bool) -> String {
 		let view = self.app().deploy(source(name)).await.unwrap();
 		assert_eq!(view.status, "building");
 		let release = if built {
@@ -421,29 +335,31 @@ fn fork_of(namespace: &str, pool: Option<&str>) -> CreateInput {
 }
 
 #[tokio::test]
-async fn a_changed_domain_reaches_an_existing_app_at_its_next_step() {
+async fn a_changed_domain_or_supervisor_converges_the_pool() {
 	let mut harness = Harness::new();
 	harness.app().create(CreateInput::default()).await.unwrap();
-	assert_eq!(harness.engine.pools.lock().unwrap().len(), 1);
-	// A step with the settings the pool was put with puts nothing.
-	harness.app().step().await;
-	assert_eq!(harness.engine.pools.lock().unwrap().len(), 1);
+	assert_eq!(harness.engine.pools().len(), 1);
+	// Converging with unchanged settings puts nothing.
+	harness.app().converge_pool().await;
+	assert_eq!(harness.engine.pools().len(), 1);
 
-	// Services starts again with another domain. The app's next step puts
-	// the pool again, once.
+	// Services starts again with another domain and supervisor pool.
+	// Convergence puts the pool again, once.
 	harness.deps.http = Some(AppHttp::parse("https://other.test").unwrap());
-	harness.app().step().await;
-	harness.app().step().await;
-	let pools = harness.engine.pools.lock().unwrap().clone();
+	harness.deps.supervisor_pool = "gantry-eu".to_owned();
+	harness.app().converge_pool().await;
+	harness.app().converge_pool().await;
+	let pools = harness.engine.pools();
 	assert_eq!(pools.len(), 2);
+	assert_eq!(pools[1].supervisor, "gantry-eu");
 	assert_eq!(pools[1].hostnames, Some(vec!["acme.other.test".to_owned()]));
 	assert_eq!(harness.state().pool.as_ref(), Some(&pools[1]));
 
 	// An app that is being deleted is left alone.
 	harness.deps.http = None;
 	harness.store.change(&mut |state| state.deleting = true);
-	harness.app().step().await;
-	assert_eq!(harness.engine.pools.lock().unwrap().len(), 2);
+	harness.app().converge_pool().await;
+	assert_eq!(harness.engine.pools().len(), 2);
 }
 
 #[tokio::test]
@@ -452,7 +368,7 @@ async fn without_a_domain_an_app_has_no_url_and_its_pool_no_hostname() {
 	harness.deps.http = None;
 	let app = harness.app().create(CreateInput::default()).await.unwrap();
 	assert_eq!(app.url, None);
-	assert_eq!(harness.engine.pools.lock().unwrap()[0].hostnames, None);
+	assert_eq!(harness.engine.pools()[0].hostnames, None);
 }
 
 #[tokio::test]
@@ -549,7 +465,6 @@ async fn an_app_with_previews_is_not_deleted_and_keeps_running() {
 	assert_eq!(error_code(&error), "user.app_has_previews");
 	// Nothing was stopped or removed.
 	assert_eq!(harness.state(), before);
-	assert!(harness.vms.calls().is_empty());
 	assert!(!harness
 		.releases
 		.calls()
@@ -601,20 +516,13 @@ async fn create_refuses_reserved_env_keys() {
 			"put_pool dynamic-app-acme default"
 		]
 	);
-	let pool = harness.engine.pools.lock().unwrap()[0].clone();
+	let pool = harness.engine.pools()[0].clone();
+	assert_eq!(pool.supervisor, DEFAULT_SUPERVISOR_POOL);
 	assert!(pool.drain_on_version_upgrade);
-	// Longer than a scale-up request waits for its node, shorter than an
-	// actor's caller waits.
-	assert_eq!(pool.scale_up.timeout_ms, 35_000);
 	assert_eq!(pool.hostnames, Some(vec!["acme.apps.test".to_owned()]));
+	assert_eq!(pool.deployment, None);
 	assert_eq!(app.url.as_deref(), Some("https://acme.apps.test"));
 	assert_eq!(app.namespace, "dynamic-app-acme");
-	let key = harness.state().scale_up_key;
-	assert_eq!(key.len(), 64);
-	assert_eq!(
-		pool.scale_up.url,
-		format!("http://services.test/dynamic-apps/v1/apps/acme/scale-up?key={key}")
-	);
 
 	// An update is held to the same rule, and an app is made once.
 	let error = harness
@@ -663,18 +571,20 @@ async fn config_values_are_bounded() {
 }
 
 #[tokio::test]
-async fn a_failed_build_leaves_the_active_release_alone() {
+async fn a_failed_build_leaves_the_active_release_and_pool_alone() {
 	let harness = Harness::new();
 	harness.app().create(CreateInput::default()).await.unwrap();
 	let good = harness.deploy("good", true).await;
 	let before = harness.state();
 	assert_eq!(before.active_release.as_deref(), Some(good.as_str()));
 	assert_eq!(before.generation, 1);
+	let pools_before = harness.engine.pools().len();
 
 	let bad = harness.deploy("bad", false).await;
 	let after = harness.state();
 	assert_eq!(after.active_release, before.active_release);
 	assert_eq!(after.generation, before.generation);
+	assert_eq!(harness.engine.pools().len(), pools_before);
 	let releases = harness.app().releases().await.unwrap();
 	assert_eq!(
 		releases
@@ -694,7 +604,7 @@ async fn a_failed_build_leaves_the_active_release_alone() {
 }
 
 #[tokio::test]
-async fn a_lost_build_notice_is_found_by_asking() {
+async fn a_lost_build_notice_is_found_by_asking_and_syncs_the_pool() {
 	let harness = Harness::new();
 	harness.app().create(CreateInput::default()).await.unwrap();
 	let view = harness.app().deploy(source("a")).await.unwrap();
@@ -711,6 +621,24 @@ async fn a_lost_build_notice_is_found_by_asking() {
 	let releases = harness.app().releases().await.unwrap();
 	assert_eq!(releases[0].status, "active");
 	assert_eq!(harness.state().generation, 1);
+	let last_pool = harness.engine.pools().pop().unwrap();
+	assert_eq!(
+		last_pool.deployment,
+		Some(DeploymentConfig {
+			source: BuildSource::Url {
+				url: "http://store.test/sha256:a".to_owned(),
+				sha256: "a".to_owned(),
+			},
+			entry: format!("/opt/agentos/pkgs/dynamic-app/{}/dist/main.mjs", view.id),
+			version: 1,
+			env: BTreeMap::new(),
+			limits: DeploymentLimits {
+				memory_mb: 512,
+				v8_heap_mb: 128,
+				cpu_millicores: 1000,
+			},
+		})
+	);
 
 	// A repeated notice does not activate again.
 	harness.app().release_built(&view.id).await.unwrap();
@@ -748,7 +676,7 @@ async fn the_twenty_first_release_drops_the_oldest_inactive_one() {
 }
 
 #[tokio::test]
-async fn activate_raises_the_generation_even_for_an_older_release() {
+async fn activate_raises_the_generation_and_publishes_deployment_even_for_an_older_release() {
 	let harness = Harness::new();
 	harness.app().create(CreateInput::default()).await.unwrap();
 	let first = harness.deploy("first", true).await;
@@ -766,21 +694,51 @@ async fn activate_raises_the_generation_even_for_an_older_release() {
 		Some(first.as_str())
 	);
 	assert_eq!(harness.state().generation, 3);
+	let rolled_back = harness.engine.pools().pop().unwrap().deployment.unwrap();
+	assert_eq!(rolled_back.version, 3);
+	assert_eq!(
+		rolled_back.source,
+		BuildSource::Url {
+			url: "http://store.test/sha256:first".to_owned(),
+			sha256: "first".to_owned(),
+		}
+	);
+	assert_eq!(
+		rolled_back.entry,
+		format!("/opt/agentos/pkgs/dynamic-app/{first}/dist/main.mjs")
+	);
 
-	// Activating the release that already serves still replaces the nodes.
+	// Activating the release that already serves still bumps version on the pool.
 	harness.app().activate(&first).await.unwrap();
 	assert_eq!(harness.state().generation, 4);
+	assert_eq!(
+		harness
+			.engine
+			.pools()
+			.pop()
+			.unwrap()
+			.deployment
+			.unwrap()
+			.version,
+		4
+	);
 
-	// The same source deployed again is activated without a build.
+	// The same source deployed again is activated without a build and synced to the pool.
 	let builds = harness.releases.calls().len();
 	let view = harness.app().deploy(source("second")).await.unwrap();
-	assert_eq!((view.id, view.status.as_str()), (second, "active"));
+	assert_eq!((view.id, view.status.as_str()), (second.clone(), "active"));
 	assert_eq!(harness.releases.calls().len(), builds);
 	assert_eq!(harness.state().generation, 5);
+	let redeployed = harness.engine.pools().pop().unwrap().deployment.unwrap();
+	assert_eq!(redeployed.version, 5);
+	assert_eq!(
+		redeployed.entry,
+		format!("/opt/agentos/pkgs/dynamic-app/{second}/dist/main.mjs")
+	);
 }
 
 #[tokio::test]
-async fn promotion_adopts_the_digest_without_a_build() {
+async fn promotion_adopts_the_digest_without_a_build_and_publishes_to_the_pool() {
 	let harness = Harness::new();
 	harness.app().create(CreateInput::default()).await.unwrap();
 	harness.releases.set(
@@ -816,6 +774,19 @@ async fn promotion_adopts_the_digest_without_a_build() {
 		["adopt acme 0123456789abcdef sha256:staging"]
 	);
 	assert_eq!(harness.state().generation, 1);
+	let promoted = harness.engine.pools().pop().unwrap().deployment.unwrap();
+	assert_eq!(promoted.version, 1);
+	assert_eq!(
+		promoted.source,
+		BuildSource::Url {
+			url: "http://store.test/sha256:staging".to_owned(),
+			sha256: "staging".to_owned(),
+		}
+	);
+	assert_eq!(
+		promoted.entry,
+		"/opt/agentos/pkgs/dynamic-app/0123456789abcdef/dist/main.mjs"
+	);
 
 	let error = harness
 		.app()
@@ -834,21 +805,30 @@ async fn promotion_adopts_the_digest_without_a_build() {
 }
 
 #[tokio::test]
-async fn a_changed_env_or_vm_swaps_the_node_and_leaves_the_pool() {
+async fn a_changed_env_or_vm_updates_the_pool_deployment() {
 	let harness = Harness::new();
 	harness.app().create(CreateInput::default()).await.unwrap();
 	harness.deploy("a", true).await;
 	assert_eq!(harness.state().generation, 1);
+	// Pool put once on create, and once when release "a" became active.
+	assert_eq!(harness.engine.pools().len(), 2);
 
-	// A connected node keeps the env and memory it started with, so the
-	// node is replaced. The pool is put once, by `create`.
+	// Updating env bumps generation and publishes the new deployment to the pool.
 	let app = harness.app().update(env(&[("A", "1")])).await.unwrap();
 	assert_eq!(app.generation, 2);
+	let pool = harness.engine.pools().pop().unwrap();
+	let deployment = pool.deployment.unwrap();
+	assert_eq!(deployment.version, 2);
+	assert_eq!(deployment.env.get("A").map(String::as_str), Some("1"));
+	assert_eq!(deployment.limits.v8_heap_mb, 128);
+	assert_eq!(deployment.limits.memory_mb, 512);
+
+	// Updating VM limits bumps generation and publishes updated limits.
 	let app = harness
 		.app()
 		.update(ConfigInput {
 			vm: Some(VmInput {
-				memory_mb: None,
+				memory_mb: Some(512),
 				network: Some(Network::Allow),
 			}),
 			..ConfigInput::default()
@@ -857,11 +837,17 @@ async fn a_changed_env_or_vm_swaps_the_node_and_leaves_the_pool() {
 		.unwrap();
 	assert_eq!(app.generation, 3);
 	assert_eq!(app.config.env["A"], "1");
-	assert_eq!(harness.engine.pools.lock().unwrap().len(), 1);
+	assert_eq!(harness.engine.pools().len(), 4);
+	let deployment = harness.engine.pools().pop().unwrap().deployment.unwrap();
+	assert_eq!(deployment.version, 3);
+	assert_eq!(deployment.limits.v8_heap_mb, 512);
+	assert_eq!(deployment.limits.memory_mb, 896);
+	assert_eq!(deployment.limits.cpu_millicores, 1000);
 
-	// The same values again change nothing.
+	// The same values again change nothing and do not put the pool again.
 	let app = harness.app().update(env(&[("A", "1")])).await.unwrap();
 	assert_eq!(app.generation, 3);
+	assert_eq!(harness.engine.pools().len(), 4);
 }
 
 #[tokio::test]
@@ -910,7 +896,7 @@ async fn an_actor_token_grants_the_gateway_of_one_actor() {
 }
 
 #[tokio::test]
-async fn status_follows_the_active_release() {
+async fn status_follows_the_active_release_and_engine_pool_nodes() {
 	let harness = Harness::new();
 	harness
 		.app()
@@ -923,6 +909,30 @@ async fn status_follows_the_active_release() {
 	let status = harness.app().status().await.unwrap();
 	assert_eq!(status.state, "idle");
 	assert_eq!(status.active_release.as_deref(), Some(id.as_str()));
+	assert!(status.nodes.is_empty());
+
+	// A node that is registered but not yet connected reports "starting".
+	*harness.engine.disconnected.lock().unwrap() = vec!["vm-1".to_owned()];
+	let status = harness.app().status().await.unwrap();
+	assert_eq!(status.state, "starting");
+	assert_eq!(status.nodes.len(), 1);
+	assert_eq!(status.nodes[0].id, "vm-1");
+	assert_eq!(status.nodes[0].state, NodeState::Booting);
+
+	// Once connected, the app reports "running"; stopping nodes report "draining".
+	*harness.engine.disconnected.lock().unwrap() = Vec::new();
+	*harness.engine.connected.lock().unwrap() = vec!["vm-2".to_owned()];
+	*harness.engine.stopping.lock().unwrap() = vec!["vm-1".to_owned()];
+	let status = harness.app().status().await.unwrap();
+	assert_eq!(status.state, "running");
+	assert_eq!(
+		status
+			.nodes
+			.iter()
+			.map(|node| (node.id.as_str(), node.state))
+			.collect::<Vec<_>>(),
+		[("vm-2", NodeState::Ready), ("vm-1", NodeState::Draining)]
+	);
 }
 
 #[tokio::test]
@@ -952,7 +962,7 @@ async fn a_delete_that_failed_is_finished_by_calling_it_again() {
 	harness.app().create(CreateInput::default()).await.unwrap();
 	let id = harness.deploy("a", true).await;
 
-	// Asked once before the app is stopped, and once after.
+	// Asked once before the app's releases are destroyed, and once after.
 	*harness.engine.delete_refusals.lock().unwrap() = 2;
 	assert!(harness.app().delete().await.is_err());
 	// The app is neither there nor gone, and only `delete` takes it further.

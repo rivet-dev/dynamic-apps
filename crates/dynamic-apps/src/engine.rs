@@ -1,5 +1,6 @@
 //! The parts of the Engine's management API that Dynamic Apps calls.
 
+use std::collections::BTreeMap;
 use std::fmt;
 use std::time::Duration;
 
@@ -17,24 +18,52 @@ const NODES_PAGE: u32 = 100;
 const NAMESPACE_POLL: Duration = Duration::from_millis(500);
 const NAMESPACE_POLLS: u32 = 20;
 
-/// The pool settings Dynamic Apps owns. Sent whole on every put.
+/// Proposed pool settings sent on each deploy. Engine support is pending.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PoolConfig {
+	/// The Gantry supervisor pool that spawns and manages VMs for this app pool.
+	#[serde(default)]
+	pub supervisor: String,
 	pub drain_on_version_upgrade: bool,
-	#[serde(rename = "scale_up_experimental")]
-	pub scale_up: ScaleUpConfig,
 	/// The hostnames whose HTTP requests go to the pool's nodes. Left out,
 	/// the pool keeps what it has.
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub hostnames: Option<Vec<String>>,
+	/// The active release's deployment spec for Gantry to fetch and boot.
+	/// Absent until the app has a built, active release.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub deployment: Option<DeploymentConfig>,
 }
 
-/// Where the Engine asks for a node when an actor or an HTTP request finds
-/// none, and how long it waits for the answer before it looks again.
+/// How Gantry fetches the app's `.aospkg` package.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ScaleUpConfig {
-	pub url: String,
-	pub timeout_ms: u32,
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum BuildSource {
+	/// v1: hosted `.aospkg` URL (signed S3 URL from `TempReleaseStore`) + hex SHA-256.
+	Url { url: String, sha256: String },
+}
+
+/// Requested CPU, memory and V8 heap limits for a new app VM.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeploymentLimits {
+	pub memory_mb: u32,
+	pub v8_heap_mb: u32,
+	pub cpu_millicores: u32,
+}
+
+/// What Gantry runs for an app's active release on its Engine pool.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeploymentConfig {
+	pub source: BuildSource,
+	/// Entry point path inside the mounted `.aospkg` (e.g.
+	/// `/opt/agentos/pkgs/dynamic-app/<release>/dist/main.mjs`).
+	pub entry: String,
+	/// Monotonic generation bumped on every deploy, rollback, or config change.
+	/// Exposed as `RIVET_NODE_VERSION` so `drain_on_version_upgrade` rolls VMs cleanly.
+	pub version: u64,
+	/// Plain environment variables passed to the app's VM.
+	pub env: BTreeMap<String, String>,
+	pub limits: DeploymentLimits,
 }
 
 /// What became of a request to create a namespace.

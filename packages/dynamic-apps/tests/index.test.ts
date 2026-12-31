@@ -222,21 +222,23 @@ test("fetch sends the request to the app's pool as it came", async () => {
 
 	expect(response.status).toBe(201);
 	expect(await response.text()).toBe("created");
-	expect(seen[0].url).toBe("http://engine.test/api/items?page=2&q=a%20b");
+	expect(seen[0].url).toBe(
+		"http://engine.test/fetch/dynamic-app2-acme/default/api/items?page=2&q=a%20b",
+	);
 	expect(seen[0].init.method).toBe("POST");
 	const headers = new Headers(seen[0].init.headers);
-	expect(headers.get("x-rivet-target")).toBe("pool");
-	expect(headers.get("x-rivet-namespace")).toBe("dynamic-app2-acme");
-	expect(headers.get("x-rivet-pool")).toBe("default");
+	expect(headers.has("x-rivet-target")).toBe(false);
+	expect(headers.has("x-rivet-namespace")).toBe(false);
+	expect(headers.has("x-rivet-pool")).toBe(false);
 	expect(headers.get("x-trace")).toBe("t1");
-	// A visitor's `Host` would pick the app before the headers above do.
+	// A visitor's `Host` would pick the app before the /fetch path does.
 	expect(headers.has("host")).toBe(false);
 	// The app gets the caller's own credential, and never the SDK's token.
 	expect(headers.get("authorization")).toBe("Bearer the-users-own");
 	expect(await new Response(seen[0].init.body).text()).toBe('{"name":"x"}');
 
 	await apps.fetch("acme", new Request("https://example.com/"));
-	expect(seen[1].url).toBe("http://engine.test/");
+	expect(seen[1].url).toBe("http://engine.test/fetch/dynamic-app2-acme/default/");
 	expect(seen[1].init.body).toBeUndefined();
 	// Where the app is was asked once, and is asked again a minute later.
 	expect(calls).toHaveLength(1);
