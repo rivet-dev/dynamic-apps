@@ -34,13 +34,12 @@ const BUILD_LEASE_MS: u64 = 10 * 60 * 1000;
 const BUILD_FILESYSTEM_BYTES: u64 = 512 * 1024 * 1024;
 const BUILD_FILESYSTEM_FILES: u64 = 200_000;
 /// Part of every release id, so a change to the build gives new ids.
-const BUILDER_VERSION: &str = "dynamic-apps-builder-1";
+const BUILDER_VERSION: &str = "dynamic-apps-builder-2";
 const ESBUILD: &str = "esbuild-wasm@0.27.4";
-/// In a VM, a RivetKit app that only calls `registry.start()` exits before its
-/// node connects, because nothing there keeps Node running as it does outside
-/// a VM. This timer at the top of the bundle does.
-const KEEP_ALIVE_BANNER: &str = "--banner:js=setInterval(() => {}, 2147483647);";
+/// Bundled CommonJS code needs require. The timer keeps Node alive until RivetKit connects.
+const BUNDLE_BANNER: &str = "--banner:js=import { createRequire as __createRequire } from \"node:module\"; const require = __createRequire(import.meta.url); setInterval(() => {}, 2147483647);";
 const APP_DIR: &str = "/app";
+const KEEP_DIR: &str = "/tmp/dynamic-apps-keep";
 const OUT_DIR: &str = "/tmp/dynamic-apps-out";
 /// The package every release is, and so part of where a VM mounts it.
 pub(crate) const PACKAGE_NAME: &str = "dynamic-app";
@@ -59,16 +58,30 @@ const LOG_BATCH_BYTES: usize = 256 * 1024;
 const FIND_NATIVE_ADDONS: &str =
 	"rm -rf node_modules/@rivetkit/rivetkit-napi-* node_modules/@rivetkit/engine-cli-* \
 	&& find . -name '*.node' -type f | head -n 5";
-/// Packs the app the same way every time and cuts the archive into parts.
-/// `node_modules/.bin` holds links that point up a folder, which a VM refuses.
-/// Source maps and type declarations in `node_modules` are never loaded when
-/// the app runs and are almost half of a RivetKit app's bytes, so they are
-/// left out: every VM that does not have the release cached downloads it.
+/// Keep the WASM loader and binary together. Everything else in node_modules
+/// is either bundled or unavailable in the guest.
 fn pack_script() -> String {
 	format!(
-		"if [ -d node_modules ]; then find node_modules -name .bin -type d -prune -exec rm -rf {{}} + \
-		&& find node_modules -type f \\( -name '*.map' -o -name '*.d.ts' -o -name '*.d.mts' -o -name '*.d.cts' \\) -delete; fi \
-		&& rm -rf {OUT_DIR} && mkdir -p {OUT_DIR} \
+		"set -e; \
+		if [ -d node_modules ]; then \
+		rm -rf {KEEP_DIR}; \
+		wasm_dir=\"\"; \
+		if [ -d node_modules/@rivetkit/rivetkit-wasm ]; then \
+		wasm_dir=node_modules/@rivetkit/rivetkit-wasm; \
+		else \
+		wasm_dir=$(find node_modules -type d -path '*/@rivetkit/rivetkit-wasm' | head -n 1); \
+		fi; \
+		if [ -n \"$wasm_dir\" ]; then \
+		mkdir -p {KEEP_DIR}/@rivetkit && mv \"$wasm_dir\" {KEEP_DIR}/@rivetkit/rivetkit-wasm; \
+		fi; \
+		rm -rf node_modules; \
+		if [ -d {KEEP_DIR}/@rivetkit/rivetkit-wasm ]; then \
+		mv {KEEP_DIR} node_modules; \
+		find node_modules -name .bin -type d -prune -exec rm -rf {{}} +; \
+		find node_modules -type f \\( -name '*.map' -o -name '*.d.ts' -o -name '*.d.mts' -o -name '*.d.cts' \\) -delete; \
+		fi; \
+		fi; \
+		rm -rf {OUT_DIR} && mkdir -p {OUT_DIR} \
 		&& tar --sort=name --mtime=@0 --owner=0 --group=0 -czf - . | split -b {EXPORT_PART_BYTES} - {OUT_DIR}/part. \
 		&& ls {OUT_DIR}"
 	)
@@ -485,13 +498,14 @@ impl Builder<'_> {
 				"esbuild",
 				entry,
 				"--bundle",
+				"--minify",
 				"--format=esm",
 				"--platform=node",
 				"--target=node22",
-				// Packages stay as they are in node_modules, which keeps
-				// RivetKit's WASM file beside the code that loads it.
-				"--packages=external",
-				KEEP_ALIVE_BANNER,
+				"--external:@rivetkit/rivetkit-wasm",
+				"--external:@rivetkit/rivetkit-napi",
+				"--external:@rivetkit/engine-cli",
+				BUNDLE_BANNER,
 				"--outfile=dist/main.mjs",
 			],
 		)

@@ -468,9 +468,12 @@ async fn a_build_installs_bundles_packs_and_stores_the_package() {
 	assert!(commands[1].contains("rivetkit-napi-"), "{}", commands[1]);
 	assert_eq!(
 		commands[2],
-		"npm exec --yes --package esbuild-wasm@0.27.4 -- esbuild src/index.ts --bundle --format=esm \
-		 --platform=node --target=node22 --packages=external \
-		 --banner:js=setInterval(() => {}, 2147483647); --outfile=dist/main.mjs"
+		format!(
+			"npm exec --yes --package {ESBUILD} -- esbuild src/index.ts --bundle --minify \
+			 --format=esm --platform=node --target=node22 \
+			 --external:@rivetkit/rivetkit-wasm --external:@rivetkit/rivetkit-napi \
+			 --external:@rivetkit/engine-cli {BUNDLE_BANNER} --outfile=dist/main.mjs"
+		)
 	);
 	assert_eq!(commands[3], "npm prune --omit=dev --omit=optional");
 	let install = calls

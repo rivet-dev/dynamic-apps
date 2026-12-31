@@ -93,6 +93,18 @@ test("a vanilla rivetkit app builds into an aospkg with no .node file and boots"
 		expect(found.stdout).toContain("dist");
 		expect(found.stdout).not.toContain("agentos-package.json");
 
+		const modules = await vm.v1.process.run({
+			command: "sh",
+			args: [
+				"-c",
+				`cd ${root}/node_modules && ls && ls @rivetkit && find @rivetkit/rivetkit-wasm -name '*.wasm'`,
+			],
+		});
+		const [scope, runtime, wasm] = modules.stdout.trim().split("\n");
+		expect(scope).toBe("@rivetkit");
+		expect(runtime).toBe("rivetkit-wasm");
+		expect(wasm).toMatch(/\.wasm$/);
+
 		const node = await vm.v1.process.spawn({
 			command: "node",
 			args: [`${root}/dist/main.mjs`],

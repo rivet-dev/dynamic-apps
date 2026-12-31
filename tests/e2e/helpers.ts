@@ -83,7 +83,7 @@ export function releaseId(files: Source): string {
 		length.writeBigUInt64BE(BigInt(bytes.length));
 		hash.update(length).update(bytes);
 	};
-	field(Buffer.from("dynamic-apps-builder-1"));
+	field(Buffer.from("dynamic-apps-builder-2"));
 	const paths = Object.keys(files).sort((a, b) =>
 		Buffer.compare(Buffer.from(a), Buffer.from(b)),
 	);
