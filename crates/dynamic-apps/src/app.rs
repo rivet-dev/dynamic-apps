@@ -1,35 +1,34 @@
-//! `dynamicApps.app [appId]`: one app's config, releases and tokens. It
-//! creates the app's namespace and pool and decides which release serves.
+//! `dynamicApps.app [appId]`: one app's config, releases, pool deployment spec,
+//! and tokens. It creates the app's namespace and pool, decides which release
+//! serves, and publishes the active deployment spec to the Engine pool for
+//! Gantry (`envoy-supervisor`) to execute.
 
 use std::collections::BTreeMap;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
-use std::time::Duration;
 
-use anyhow::{anyhow, Context, Result};
+use anyhow::{Context, Result};
 use async_trait::async_trait;
-use futures_util::future::join_all;
 use rivetkit::{action, Action, Actor, ActorKeySegment, Ctx, Handles};
 use rivetkit_client::{Client, GetOptions};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
 use crate::engine::{
-	is_engine_error, Engine, EngineError, Grant, GrantTarget, NamespaceCreate, PoolConfig,
-	ScaleUpConfig, TokenRequest,
+	is_engine_error, BuildSource, DeploymentConfig, DeploymentLimits, Engine, EngineError, Grant,
+	GrantTarget, NamespaceCreate, PoolConfig, TokenRequest,
 };
 use crate::error::user_error;
 use crate::names::{
 	is_app_namespace, namespace, numbered_namespace, validate_app_id, AppHttp, LOGS_ACTOR,
 	MAX_NAMESPACE_NUMBER, POOL, RELEASE_ACTOR,
 };
-use crate::nodes::{vm_key, Backoff, Node, NodeExited, NodeState, ScaleUp, SCALE_UP_TIMEOUT_MS};
 use crate::release::{
 	compute_release_id, source_bytes, validate_source, FileContent, Release, SourceFiles,
+	PACKAGE_NAME,
 };
 use crate::temp_store::ReleaseUrl;
-use crate::vms::{self, ClientVms, Vms};
 
 /// The releases an app keeps. One more drops the oldest that is not active.
 pub const MAX_RELEASES: usize = 20;
@@ -38,9 +37,11 @@ const MAX_TOKEN_SECONDS: u64 = 86_400;
 const MAX_ENV_BYTES: usize = 32 * 1024;
 const MIN_MEMORY_MB: u32 = 64;
 const MAX_MEMORY_MB: u32 = 2048;
-/// How often and how long `delete` waits for the app's nodes to leave.
-const DELETE_ATTEMPTS: u32 = 10;
-const DELETE_RETRY: Duration = Duration::from_secs(2);
+/// Reserve memory for the launcher and sidecar outside the V8 heap.
+const DEFAULT_CONTAINER_MEMORY_OVERHEAD_MB: u32 = 384;
+const MIN_CONTAINER_MEMORY_MB: u32 = 512;
+/// Default cgroup v2 CPU cap (1 vCPU) published in `deployment.limits`.
+const DEFAULT_CPU_MILLICORES: u32 = 1000;
 /// How long after a preview failed to delete itself it tries again.
 const EXPIRE_RETRY_MS: i64 = 3_600_000;
 
@@ -199,25 +200,14 @@ pub struct AppState {
 	/// Oldest first.
 	pub releases: Vec<ReleaseRecord>,
 	pub active_release: Option<String>,
-	/// Rises when the app's nodes must be replaced: on `activate`, and when
-	/// what a node is started with changes.
+	/// Rises when the app's pool deployment version must advance: on `activate`,
+	/// and when `env` or `vm` config changes.
 	pub generation: u64,
-	/// The secret in the pool's scale-up URL.
-	pub scale_up_key: String,
-	/// The app's nodes, and for a moment the nodes that replace them.
-	pub nodes: Vec<Node>,
-	/// The boot delay of each release whose nodes failed.
-	pub backoff: BTreeMap<String, Backoff>,
-	/// When the nodes' leases were last renewed.
-	pub renewed_ms: i64,
-	/// When the next step is scheduled.
-	pub tick_at_ms: Option<i64>,
-	/// Set when `delete` starts. From then on no node is booted and every
-	/// action but `delete` is refused.
+	/// Set when `delete` starts. From then on every action but `delete` is refused.
 	#[serde(default)]
 	pub deleting: bool,
 	/// The pool as Dynamic Apps last put it. Unset for an app made before
-	/// it was kept, which gets its pool put again at its next step.
+	/// it was kept, which gets its pool put again on convergence.
 	#[serde(default)]
 	pub pool: Option<PoolConfig>,
 	/// The app's namespace. Unset means the first one of its ID, as in an app
@@ -248,8 +238,8 @@ impl AppState {
 		self.expires_at_ms.is_some_and(|at| at <= now)
 	}
 
-	/// Makes `id` the release that serves. The nodes are replaced even when
-	/// it already was.
+	/// Makes `id` the release that serves. The generation rises even when
+	/// it already was, so Gantry drains old VMs and boots fresh ones.
 	fn activate(&mut self, id: &str) {
 		self.active_release = Some(id.to_owned());
 		self.generation += 1;
@@ -341,6 +331,17 @@ impl ReleaseView {
 			created_at: record.created_at_ms,
 		}
 	}
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum NodeState {
+	/// Registered on the pool, not connected yet.
+	Booting,
+	/// Connected to the Engine and serving the pool.
+	Ready,
+	/// Draining actors and HTTP requests before exiting.
+	Draining,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -490,18 +491,11 @@ pub(crate) trait Store: Send + Sync {
 /// What the app calls. The service's clients here; stubs in tests.
 pub(crate) struct Deps {
 	pub(crate) engine: Arc<dyn Engine>,
-	pub(crate) vms: Arc<dyn Vms>,
 	pub(crate) releases: Arc<dyn Releases>,
-	/// Where the Engine reaches Services.
-	pub(crate) services_url: String,
-	/// Where a node reaches the Engine.
-	pub(crate) engine_endpoint: String,
-	/// Where a VM downloads a built release.
+	/// The Gantry supervisor pool assigned to this app's Engine pool.
+	pub(crate) supervisor_pool: String,
+	/// Where Gantry downloads a built release `.aospkg`.
 	pub(crate) release_url: ReleaseUrl,
-	/// How long a node runs no actor before its process exits.
-	pub(crate) node_idle_exit_ms: u64,
-	/// How old a node gets before another node replaces it.
-	pub(crate) node_replace_age_ms: i64,
 	/// Where apps answer HTTP.
 	pub(crate) http: Option<AppHttp>,
 	/// Experimental. The namespaces a preview may fork beside those of apps.
@@ -509,26 +503,16 @@ pub(crate) struct Deps {
 	/// Experimental. How long a preview lasts after its last deploy.
 	pub(crate) preview_ttl_ms: i64,
 	pub(crate) now_ms: Arc<dyn Fn() -> i64 + Send + Sync>,
-	pub(crate) pause: Pause,
 }
-
-/// Waits this many milliseconds.
-pub(crate) type Pause = Arc<dyn Fn(i64) -> Pin<Box<dyn Future<Output = ()> + Send>> + Send + Sync>;
 
 /// One app, as its actor's actions see it.
 pub(crate) struct App<'a> {
 	pub(crate) app_id: &'a str,
 	pub(crate) deps: &'a Deps,
 	pub(crate) store: &'a dyn Store,
-	/// Held by every action that changes the config or the releases, so they
-	/// run one at a time.
+	/// Held by every action that changes the config, releases, or Engine pool,
+	/// so they run one at a time.
 	pub(crate) change: &'a tokio::sync::Mutex<()>,
-	/// Held by a step of node work, so two never run at once.
-	pub(crate) stepping: &'a tokio::sync::Mutex<()>,
-	/// Held by the scale-up request that looks after the nodes, so requests
-	/// that arrive together share one boot. Holds when the Engine was last
-	/// seen to list a node.
-	pub(crate) scaling: &'a tokio::sync::Mutex<i64>,
 }
 
 /// What `deploy` takes: the app's files, or a built release of another app.
@@ -647,23 +631,96 @@ impl App<'_> {
 			.with_context(|| format!("release {id} is not recorded"))
 	}
 
-	fn pool_config(&self, state: &AppState) -> PoolConfig {
-		PoolConfig {
-			drain_on_version_upgrade: true,
-			scale_up: ScaleUpConfig {
-				url: format!(
-					"{}/dynamic-apps/v1/apps/{}/scale-up?key={}",
-					self.deps.services_url.trim_end_matches('/'),
-					self.app_id,
-					state.scale_up_key
-				),
-				timeout_ms: SCALE_UP_TIMEOUT_MS,
+	/// Project the active release into the proposed Engine pool configuration.
+	fn pool_config(&self, state: &AppState) -> Result<PoolConfig> {
+		let deployment = match state.active_release.as_deref() {
+			Some(release_id) => match state.release(release_id) {
+				Some(Release::Built { digest, entry, .. }) => {
+					let url = (self.deps.release_url)(digest)?;
+					let sha256 = digest.strip_prefix("sha256:").unwrap_or(digest).to_owned();
+					let v8_heap_mb = state.config.vm.memory_mb;
+					let memory_mb = v8_heap_mb
+						.saturating_add(DEFAULT_CONTAINER_MEMORY_OVERHEAD_MB)
+						.max(MIN_CONTAINER_MEMORY_MB);
+					Some(DeploymentConfig {
+						source: BuildSource::Url { url, sha256 },
+						entry: format!("/opt/agentos/pkgs/{PACKAGE_NAME}/{release_id}/{entry}"),
+						version: state.generation,
+						env: state.config.env.clone(),
+						// The proposed pool format cannot carry the app network policy yet.
+						limits: DeploymentLimits {
+							memory_mb,
+							v8_heap_mb,
+							cpu_millicores: DEFAULT_CPU_MILLICORES,
+						},
+					})
+				}
+				_ => None,
 			},
+			None => None,
+		};
+		Ok(PoolConfig {
+			supervisor: self.deps.supervisor_pool.clone(),
+			drain_on_version_upgrade: true,
 			hostnames: self
 				.deps
 				.http
 				.as_ref()
 				.map(|http| vec![http.hostname(self.app_id)]),
+			deployment,
+		})
+	}
+
+	/// Publishes `pool` onto the Engine, translating `pool.hostname_taken` once
+	/// for every caller (`create`, `update`, `activate`, `deploy`, `release_built`).
+	async fn put_pool(&self, namespace: &str, pool_name: &str, pool: &PoolConfig) -> Result<()> {
+		self.deps
+			.engine
+			.put_pool(namespace, pool_name, pool)
+			.await
+			.map_err(|error| {
+				if is_engine_error(&error, "pool", "hostname_taken") {
+					user_error(
+						"hostname_taken",
+						format!(
+							"the hostname of app {} belongs to another pool",
+							self.app_id
+						),
+					)
+				} else {
+					error
+				}
+			})
+	}
+
+	async fn put_pool_for(&self, state: &AppState) -> Result<PoolConfig> {
+		let pool = self.pool_config(state)?;
+		self.put_pool(&self.namespace(), &self.pool_name(), &pool)
+			.await?;
+		Ok(pool)
+	}
+
+	/// Maps definite Engine pool-configuration rejections to existing redacted
+	/// error codes. Ambiguous or transient errors return `None` so callers keep
+	/// them retryable instead of marking a release failed.
+	fn pool_rejection(&self, error: &anyhow::Error) -> Option<(&'static str, String)> {
+		if is_engine_error(error, "pool", "invalid") {
+			return Some((
+				"build_failed",
+				"The package was built, but the Engine rejected the pool configuration.".to_owned(),
+			));
+		}
+		error
+			.downcast_ref::<rivet_error::RivetError>()
+			.filter(|error| error.group() == "user" && error.code() == "hostname_taken")
+			.and_then(|error| error.message.clone())
+			.map(|message| ("hostname_taken", message))
+	}
+
+	fn map_deploy_rejection(&self, error: anyhow::Error) -> anyhow::Error {
+		match self.pool_rejection(&error) {
+			Some((code, message)) => user_error(code, message),
+			None => error,
 		}
 	}
 
@@ -736,36 +793,16 @@ impl App<'_> {
 		if let Some(fork) = &fork {
 			self.may_fork(fork)?;
 		}
-		// Kept across a failed attempt, so the pool's URL never changes.
-		if state.scale_up_key.is_empty() {
-			state.scale_up_key = random_key()?;
-		}
-		let (config, key) = (state.config.clone(), state.scale_up_key.clone());
+		let config = state.config.clone();
 		self.change_state(|state| {
 			state.config = config;
-			state.scale_up_key = key;
 		});
 
 		let namespace = self.create_namespace(fork.as_ref()).await?;
 		let pool_name = fork.as_ref().and_then(|fork| fork.pool.clone());
-		let pool = self.pool_config(&state);
-		let put = self
-			.deps
-			.engine
-			.put_pool(&namespace, pool_name.as_deref().unwrap_or(POOL), &pool)
-			.await;
-		if let Err(error) = put {
-			if is_engine_error(&error, "pool", "hostname_taken") {
-				return Err(user_error(
-					"hostname_taken",
-					format!(
-						"the hostname of app {} belongs to another pool",
-						self.app_id
-					),
-				));
-			}
-			return Err(error);
-		}
+		let pool = self.pool_config(&state)?;
+		self.put_pool(&namespace, pool_name.as_deref().unwrap_or(POOL), &pool)
+			.await?;
 		let now = self.now();
 		let expires_at_ms = fork.as_ref().map(|_| now + self.deps.preview_ttl_ms);
 		let state = self.change_state(|state| {
@@ -781,15 +818,25 @@ impl App<'_> {
 	}
 
 	/// Puts the app's pool again when it differs from what was last put, as
-	/// after Services started with another URL or domain. An app whose
-	/// pool was put by an older build is put once. A put that fails is tried
-	/// again at the next step.
+	/// after Services started with another domain or supervisor pool. An app
+	/// whose pool was put by an older build is put once.
 	pub(crate) async fn converge_pool(&self) {
+		let _change = self.change.lock().await;
 		let state = self.store.get();
 		if state.created_at_ms.is_none() || state.deleting {
 			return;
 		}
-		let pool = self.pool_config(&state);
+		let pool = match self.pool_config(&state) {
+			Ok(pool) => pool,
+			Err(error) => {
+				tracing::warn!(
+					?error,
+					app_id = self.app_id,
+					"the app's pool config could not be built"
+				);
+				return;
+			}
+		};
 		if state.pool.as_ref() == Some(&pool) {
 			return;
 		}
@@ -820,12 +867,24 @@ impl App<'_> {
 		let _change = self.change.lock().await;
 		let state = self.created()?;
 		let config = state.config.merged(input)?;
-		// A connected node keeps the memory and env it started with.
+		// A running VM keeps the memory and env it started with, so Gantry
+		// rolls VMs when either changes via a bumped deployment version.
 		let swap = config.vm != state.config.vm || config.env != state.config.env;
+		let mut next = state.clone();
+		next.config = config;
+		if swap {
+			next.generation += 1;
+		}
+		let pool = if swap && next.active_release.is_some() {
+			Some(self.put_pool_for(&next).await?)
+		} else {
+			None
+		};
 		let state = self.change_state(|state| {
-			state.config = config;
-			if swap {
-				state.generation += 1;
+			state.config = next.config;
+			state.generation = next.generation;
+			if let Some(pool) = pool {
+				state.pool = Some(pool);
 			}
 			state.clone()
 		});
@@ -836,19 +895,14 @@ impl App<'_> {
 		Ok(self.view(&self.created()?))
 	}
 
-	/// Stops the app's nodes and removes everything Dynamic Apps keeps for
-	/// it. The actor destroys itself afterwards. A delete that failed part
-	/// way is finished by calling it again. An app whose namespace has
+	/// Removes everything Dynamic Apps keeps for the app and archives its
+	/// namespace. The actor destroys itself afterwards. A delete that failed
+	/// part way is finished by calling it again. An app whose namespace has
 	/// previews is refused and keeps running.
 	pub(crate) async fn delete(&self) -> Result<()> {
 		let _change = self.change.lock().await;
 		let again = self.existing()?.deleting;
-		// The actors of a node that goes are awake, so the Engine asks for a
-		// node again at once. From here on that boots nothing.
 		self.change_state(|state| state.deleting = true);
-		// A step that is booting a node ends first, so that its VM is in the
-		// state. A later step does nothing.
-		drop(self.stepping.lock().await);
 		// The Engine looks for forks before it looks for nodes, so asking
 		// first finds a preview while the app is still whole.
 		let first = self.deps.engine.delete_namespace(&self.namespace()).await;
@@ -864,34 +918,12 @@ impl App<'_> {
 				));
 			}
 		}
-		// The nodes stay in the state until the namespace is gone, so a
-		// second call destroys again a VM that the first one left.
 		let state = self.store.get();
-		join_all(state.nodes.iter().map(|node| async move {
-			vms::destroy(self.deps.vms.as_ref(), &vm_key(self.app_id, &node.id)).await;
-		}))
-		.await;
 		for record in &state.releases {
 			self.deps.releases.destroy(self.app_id, &record.id).await;
 		}
-
-		// The Engine refuses while a node is connected, and the node of a VM
-		// that was just destroyed takes a moment to leave.
-		let mut attempts = if state.nodes.is_empty() {
-			1
-		} else {
-			DELETE_ATTEMPTS
-		};
-		while first.is_err() {
-			match self.deps.engine.delete_namespace(&self.namespace()).await {
-				Ok(()) => break,
-				Err(error) if attempts > 1 => {
-					tracing::debug!(?error, app_id = self.app_id, "namespace not deleted yet");
-					attempts -= 1;
-					tokio::time::sleep(DELETE_RETRY).await;
-				}
-				Err(error) => return Err(error),
-			}
+		if first.is_err() {
+			self.deps.engine.delete_namespace(&self.namespace()).await?;
 		}
 		self.change_state(|state| *state = AppState::default());
 		Ok(())
@@ -920,6 +952,19 @@ impl App<'_> {
 		}
 	}
 
+	/// Activates a release already recorded as `Built`, publishing the bumped
+	/// generation to the Engine before changing state.
+	async fn activate_existing(&self, mut next: AppState, id: &str) -> Result<ReleaseView> {
+		next.activate(id);
+		let pool = self.put_pool_for(&next).await?;
+		let state = self.change_state(|state| {
+			state.activate(id);
+			state.pool = Some(pool);
+			state.clone()
+		});
+		self.release_view(&state, id)
+	}
+
 	async fn deploy_source(&self, source: SourceFiles) -> Result<ReleaseView> {
 		let files = source_bytes(source)?;
 		validate_source(&files)?;
@@ -928,14 +973,37 @@ impl App<'_> {
 		let state = self.created()?;
 		// The same source again: there is nothing to build.
 		if let Some(Release::Built { .. }) = state.release(&id) {
-			let state = self.change_state(|state| {
-				state.activate(&id);
-				state.clone()
-			});
-			return self.release_view(&state, &id);
+			return self
+				.activate_existing(state, &id)
+				.await
+				.map_err(|error| self.map_deploy_rejection(error));
 		}
-		let release = self.deps.releases.build(self.app_id, &id, &files).await?;
-		self.record(&id, release).await
+		// A failed or rejected publish can leave an immutable package in the
+		// release actor. Reuse it before asking to build the same source again.
+		let release = match state.release(&id) {
+			Some(Release::Queued | Release::Building | Release::Failed { .. }) => {
+				let release = self.deps.releases.get(self.app_id, &id).await?;
+				if matches!(release, Release::Built { .. } | Release::Building) {
+					release
+				} else {
+					self.deps.releases.build(self.app_id, &id, &files).await?
+				}
+			}
+			// Avoid an extra RPC on fresh deploys; only check the release actor
+			// if starting the build failed (e.g., an already-adopted package).
+			_ => match self.deps.releases.build(self.app_id, &id, &files).await {
+				Ok(release) => release,
+				Err(error) => match self.deps.releases.get(self.app_id, &id).await {
+					Ok(release @ Release::Built { .. }) => release,
+					_ => return Err(error),
+				},
+			},
+		};
+		let view = self.record_build(&id, release).await?;
+		if let Some(error) = view.error {
+			return Err(user_error(&error.code, error.message));
+		}
+		Ok(view)
 	}
 
 	/// Takes a release another app built, without building it again.
@@ -971,34 +1039,63 @@ impl App<'_> {
 			.releases
 			.adopt(self.app_id, &from.release, &digest, size_bytes, &entry)
 			.await?;
-		self.record(&from.release, release).await
+		self.record(&from.release, release)
+			.await
+			.map_err(|error| self.map_deploy_rejection(error))
 	}
 
-	/// Records what a release is now. One that turns built becomes the
-	/// release that serves.
+	/// Records a build outcome, turning definite Engine pool rejections into a
+	/// redacted `Failed` record without replacing the active release.
+	async fn record_build(&self, id: &str, release: Release) -> Result<ReleaseView> {
+		match self.record(id, release).await {
+			Ok(view) => Ok(view),
+			Err(error) => {
+				let Some((code, message)) = self.pool_rejection(&error) else {
+					return Err(error);
+				};
+				self.record(
+					id,
+					Release::Failed {
+						code: code.to_owned(),
+						message,
+					},
+				)
+				.await
+			}
+		}
+	}
+
+	/// Leave a completed build pending until the Engine accepts its deployment.
+	/// A failed publish can then be retried by the build notice or a release poll.
 	async fn record(&self, id: &str, release: Release) -> Result<ReleaseView> {
-		let now = self.now();
-		let (state, dropped) = self.change_state(|state| {
-			let built = matches!(release, Release::Built { .. });
-			let was_built = matches!(state.release(id), Some(Release::Built { .. }));
-			match state.releases.iter_mut().find(|record| record.id == id) {
-				Some(record) => record.release = release,
-				None => state.releases.push(ReleaseRecord {
-					id: id.to_owned(),
-					created_at_ms: now,
-					release,
-				}),
+		let mut next = self.store.get();
+		let activate = matches!(release, Release::Built { .. });
+		match next.releases.iter_mut().find(|record| record.id == id) {
+			Some(record) => record.release = release,
+			None => next.releases.push(ReleaseRecord {
+				id: id.to_owned(),
+				created_at_ms: self.now(),
+				release,
+			}),
+		}
+		if activate {
+			next.activate(id);
+			next.pool = Some(self.put_pool_for(&next).await?);
+		}
+		let dropped = next.trim_releases(id);
+		let view = self.release_view(&next, id)?;
+		self.change_state(|state| {
+			state.releases = next.releases;
+			if activate {
+				state.active_release = next.active_release;
+				state.generation = next.generation;
+				state.pool = next.pool;
 			}
-			if built && !was_built {
-				state.activate(id);
-			}
-			let dropped = state.trim_releases(id);
-			(state.clone(), dropped)
 		});
 		for dropped in dropped {
 			self.deps.releases.destroy(self.app_id, &dropped).await;
 		}
-		self.release_view(&state, id)
+		Ok(view)
 	}
 
 	/// A build ended. Reads how from the release itself. A notice for a
@@ -1007,11 +1104,14 @@ impl App<'_> {
 	pub(crate) async fn release_built(&self, id: &str) -> Result<()> {
 		let _change = self.change.lock().await;
 		let state = self.store.get();
+		if state.created_at_ms.is_none() || state.deleting {
+			return Ok(());
+		}
 		if !matches!(state.release(id), Some(Release::Queued | Release::Building)) {
 			return Ok(());
 		}
 		let release = self.deps.releases.get(self.app_id, id).await?;
-		self.record(id, release).await?;
+		self.record_build(id, release).await?;
 		Ok(())
 	}
 
@@ -1053,15 +1153,11 @@ impl App<'_> {
 				))
 			}
 		}
-		let state = self.change_state(|state| {
-			state.activate(id);
-			state.clone()
-		});
-		self.release_view(&state, id)
+		self.activate_existing(state, id).await
 	}
 
 	/// A token that reaches one actor of the app and nothing else. Getting
-	/// the actor's ID creates the actor, which can start a node.
+	/// the actor's ID creates the actor, which can start a node via Gantry.
 	pub(crate) async fn actor_token(&self, input: ActorTokenInput) -> Result<ActorToken> {
 		self.created()?;
 		let ttl = input.ttl_seconds.unwrap_or(DEFAULT_TOKEN_SECONDS);
@@ -1107,42 +1203,55 @@ impl App<'_> {
 		})
 	}
 
+	/// Reports the app's release state and live pool nodes from the Engine.
 	pub(crate) async fn status(&self) -> Result<StatusView> {
 		let state = self.created()?;
-		let now = self.now();
-		let ready = state
-			.nodes
-			.iter()
-			.any(|node| node.state == NodeState::Ready);
-		let app_state = match (&state.active_release, state.nodes.is_empty(), ready) {
-			(None, ..) => "empty",
-			(Some(_), true, _) => "idle",
-			(Some(_), false, false) => "starting",
-			(Some(_), false, true) => "running",
+		let Some(active) = state.active_release.clone() else {
+			return Ok(StatusView {
+				state: "empty".to_owned(),
+				active_release: None,
+				generation: state.generation,
+				nodes: Vec::new(),
+			});
+		};
+		let pool_nodes = self
+			.deps
+			.engine
+			.list_pool_nodes(&self.namespace(), &self.pool_name())
+			.await?;
+		let nodes: Vec<NodeView> = pool_nodes
+			.into_iter()
+			.map(|node| {
+				let node_state = if node.stopping {
+					NodeState::Draining
+				} else if node.connected {
+					NodeState::Ready
+				} else {
+					NodeState::Booting
+				};
+				// Gantry owns VM lifecycle, so node birth timestamps are not
+				// tracked in Services; release reflects the active release.
+				NodeView {
+					id: node.key,
+					state: node_state,
+					release: active.clone(),
+					age_ms: 0,
+				}
+			})
+			.collect();
+		let ready = nodes.iter().any(|node| node.state == NodeState::Ready);
+		let app_state = match (nodes.is_empty(), ready) {
+			(true, _) => "idle",
+			(false, false) => "starting",
+			(false, true) => "running",
 		};
 		Ok(StatusView {
 			state: app_state.to_owned(),
-			active_release: state.active_release.clone(),
+			active_release: Some(active),
 			generation: state.generation,
-			nodes: state
-				.nodes
-				.iter()
-				.map(|node| NodeView {
-					id: node.id.clone(),
-					state: node.state,
-					release: node.release.clone(),
-					age_ms: now - node.born_ms,
-				})
-				.collect(),
+			nodes,
 		})
 	}
-}
-
-/// 32 random bytes as hex.
-fn random_key() -> Result<String> {
-	let mut bytes = [0u8; 32];
-	getrandom::fill(&mut bytes).map_err(|error| anyhow!("no random bytes: {error}"))?;
-	Ok(hex::encode(bytes))
 }
 
 pub(crate) fn now_ms() -> i64 {
@@ -1155,8 +1264,6 @@ type BoxFuture<T> = Pin<Box<dyn Future<Output = Result<T>> + Send>>;
 
 pub struct AppActor {
 	change: tokio::sync::Mutex<()>,
-	stepping: tokio::sync::Mutex<()>,
-	scaling: tokio::sync::Mutex<i64>,
 }
 
 struct CtxStore(Ctx<AppActor>);
@@ -1190,20 +1297,13 @@ impl Parts {
 			app_id: app_id.clone(),
 			deps: Deps {
 				engine: shared.engine.clone(),
-				vms: Arc::new(ClientVms(client.clone())),
 				releases: Arc::new(ClientReleases(client)),
-				services_url: shared.config.services_url.clone(),
-				engine_endpoint: shared.config.engine_endpoint.clone(),
+				supervisor_pool: shared.config.supervisor_pool.clone(),
 				release_url: shared.store.url_fn(),
-				node_idle_exit_ms: shared.config.node_idle_exit_ms,
-				node_replace_age_ms: shared.config.node_replace_age_ms as i64,
 				http: shared.config.http.clone(),
 				fork_namespaces: shared.config.experimental_fork_namespaces.clone(),
 				preview_ttl_ms: shared.config.experimental_preview_ttl_ms as i64,
 				now_ms: Arc::new(now_ms),
-				pause: Arc::new(|ms| {
-					Box::pin(tokio::time::sleep(Duration::from_millis(ms.max(0) as u64)))
-				}),
 			},
 			store: CtxStore(ctx.clone()),
 		})
@@ -1215,8 +1315,6 @@ impl Parts {
 			deps: &self.deps,
 			store: &self.store,
 			change: &actor.change,
-			stepping: &actor.stepping,
-			scaling: &actor.scaling,
 		}
 	}
 }
@@ -1331,26 +1429,6 @@ impl Action for ReleaseBuilt {
 	const NAME: &'static str = "releaseBuilt";
 }
 
-impl Action for ScaleUp {
-	type Output = ();
-	const NAME: &'static str = "scaleUp";
-}
-
-impl Action for NodeExited {
-	type Output = ();
-	const NAME: &'static str = "nodeExited";
-}
-
-/// The scheduled step of node work.
-#[derive(Debug, Default, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct Tick {}
-
-impl Action for Tick {
-	type Output = ();
-	const NAME: &'static str = "tick";
-}
-
 #[async_trait]
 impl Actor for AppActor {
 	type State = AppState;
@@ -1367,9 +1445,6 @@ impl Actor for AppActor {
 		Status,
 		Expire,
 		ReleaseBuilt,
-		ScaleUp,
-		NodeExited,
-		Tick,
 	);
 	type Events = ();
 	type Queue = ();
@@ -1384,37 +1459,24 @@ impl Actor for AppActor {
 	async fn create(_ctx: &Ctx<Self>) -> Result<Self> {
 		Ok(Self {
 			change: tokio::sync::Mutex::new(()),
-			stepping: tokio::sync::Mutex::new(()),
-			scaling: tokio::sync::Mutex::new(0),
 		})
+	}
+
+	async fn on_start(self: Arc<Self>, ctx: Ctx<Self>) -> Result<()> {
+		// Re-sync the pool when Services starts with a changed domain or
+		// supervisor pool, or if a previous put failed transiently.
+		let actor = self.clone();
+		let task_ctx = ctx.clone();
+		ctx.wait_until(async move {
+			if let Ok(parts) = Parts::new(&task_ctx) {
+				parts.app(&actor).converge_pool().await;
+			}
+		});
+		Ok(())
 	}
 }
 
 impl AppActor {
-	/// Does the node work that is due and schedules the next step.
-	async fn step(&self, ctx: &Ctx<Self>) {
-		let next = match Parts::new(ctx) {
-			Ok(parts) => parts.app(self).step().await,
-			Err(error) => {
-				tracing::warn!(?error, "the app's nodes were not stepped");
-				return;
-			}
-		};
-		let Some(at) = next else {
-			return;
-		};
-		// One tick is enough: a later one is left, an earlier one is added.
-		let pending = ctx.state().tick_at_ms;
-		if pending.is_some_and(|pending| pending > now_ms() && pending <= at) {
-			return;
-		}
-		ctx.state_mut().tick_at_ms = Some(at);
-		if let Err(error) = ctx.schedule().at(at, Tick::NAME, &[]).await {
-			tracing::warn!(?error, "the app's next step was not scheduled");
-			ctx.state_mut().tick_at_ms = None;
-		}
-	}
-
 	/// Experimental. Schedules the end of a preview.
 	async fn schedule_expiry(&self, ctx: &Ctx<Self>) {
 		let Some(at) = ctx.state().expires_at_ms else {
@@ -1428,14 +1490,8 @@ impl AppActor {
 	/// Deletes the app, its logs and this actor.
 	async fn remove(self: &Arc<Self>, ctx: &Ctx<Self>) -> Result<()> {
 		let parts = Parts::new(ctx)?;
-		if let Err(error) = parts.app(self).delete().await {
-			// An app that was refused keeps running, and its nodes keep
-			// their leases. One that is part way deleted steps nothing.
-			self.step_soon(ctx);
-			return Err(error);
-		}
-		// The app's logs go with it: their rows now, and their actor once
-		// the app's VMs have printed their last lines.
+		parts.app(self).delete().await?;
+		// The app's logs go with it.
 		let logs = ctx.client().and_then(|client| {
 			client.get(
 				LOGS_ACTOR,
@@ -1452,24 +1508,12 @@ impl AppActor {
 		}
 		ctx.destroy()
 	}
-
-	/// Starts a step that outlives the action that caused it.
-	fn step_soon(self: &Arc<Self>, ctx: &Ctx<Self>) {
-		let (actor, task_ctx) = (self.clone(), ctx.clone());
-		// The actor must not sleep while a VM is being started.
-		let awake = ctx.keep_awake_region();
-		ctx.wait_until(async move {
-			let _awake = awake;
-			actor.step(&task_ctx).await;
-		});
-	}
 }
 
 impl Handles<Create> for AppActor {
 	type Future = BoxFuture<AppView>;
 
 	fn handle(self: Arc<Self>, ctx: Ctx<Self>, action: Create) -> Self::Future {
-		// A new app has no node, so there is no node work to step.
 		Box::pin(async move {
 			let app = Parts::new(&ctx)?.app(&self).create(action.0).await?;
 			self.schedule_expiry(&ctx).await;
@@ -1482,11 +1526,7 @@ impl Handles<Update> for AppActor {
 	type Future = BoxFuture<AppView>;
 
 	fn handle(self: Arc<Self>, ctx: Ctx<Self>, action: Update) -> Self::Future {
-		Box::pin(async move {
-			let app = Parts::new(&ctx)?.app(&self).update(action.0).await?;
-			self.step_soon(&ctx);
-			Ok(app)
-		})
+		Box::pin(async move { Parts::new(&ctx)?.app(&self).update(action.0).await })
 	}
 }
 
@@ -1513,7 +1553,6 @@ impl Handles<Deploy> for AppActor {
 		Box::pin(async move {
 			let release = Parts::new(&ctx)?.app(&self).deploy(action).await?;
 			self.schedule_expiry(&ctx).await;
-			self.step_soon(&ctx);
 			Ok(release)
 		})
 	}
@@ -1531,11 +1570,7 @@ impl Handles<Activate> for AppActor {
 	type Future = BoxFuture<ReleaseView>;
 
 	fn handle(self: Arc<Self>, ctx: Ctx<Self>, action: Activate) -> Self::Future {
-		Box::pin(async move {
-			let release = Parts::new(&ctx)?.app(&self).activate(&action.id).await?;
-			self.step_soon(&ctx);
-			Ok(release)
-		})
+		Box::pin(async move { Parts::new(&ctx)?.app(&self).activate(&action.id).await })
 	}
 }
 
@@ -1585,53 +1620,11 @@ impl Handles<ReleaseBuilt> for AppActor {
 			Parts::new(&ctx)?
 				.app(&self)
 				.release_built(&action.release_id)
-				.await?;
-			self.step_soon(&ctx);
-			Ok(())
-		})
-	}
-}
-
-impl Handles<ScaleUp> for AppActor {
-	type Future = BoxFuture<()>;
-
-	fn handle(self: Arc<Self>, ctx: Ctx<Self>, action: ScaleUp) -> Self::Future {
-		Box::pin(async move {
-			// The Engine gets its answer once the node has connected, so the
-			// actor or the HTTP request that waits finds it.
-			let scaled = Parts::new(&ctx)?.app(&self).scale_up(action).await;
-			// The node's lease is renewed from here on, whatever the answer.
-			self.step_soon(&ctx);
-			scaled
-		})
-	}
-}
-
-impl Handles<NodeExited> for AppActor {
-	type Future = BoxFuture<()>;
-
-	fn handle(self: Arc<Self>, ctx: Ctx<Self>, action: NodeExited) -> Self::Future {
-		Box::pin(async move {
-			if Parts::new(&ctx)?.app(&self).node_exited(action).await? {
-				self.step_soon(&ctx);
-			}
-			Ok(())
-		})
-	}
-}
-
-impl Handles<Tick> for AppActor {
-	type Future = BoxFuture<()>;
-
-	fn handle(self: Arc<Self>, ctx: Ctx<Self>, _action: Tick) -> Self::Future {
-		Box::pin(async move {
-			ctx.state_mut().tick_at_ms = None;
-			self.step(&ctx).await;
-			Ok(())
+				.await
 		})
 	}
 }
 
 #[cfg(test)]
 #[path = "../tests/unit/app.rs"]
-pub(crate) mod tests;
+mod tests;

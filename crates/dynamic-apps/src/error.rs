@@ -16,14 +16,3 @@ pub(crate) fn user_error(code: &str, message: impl Into<String>) -> anyhow::Erro
 		actor: None,
 	})
 }
-
-/// The group, code and message of the error a client call was answered with.
-/// The Rust client reports a failed call only as text.
-pub(crate) fn remote_code(error: &anyhow::Error) -> Option<(String, String, String)> {
-	let text = format!("{error:#}");
-	let (_, rest) = text.split_once("action failed (")?;
-	let (pair, message) = rest.split_once("):")?;
-	let (group, code) = pair.split_once('/')?;
-	let message = message.split(", metadata=").next().unwrap_or(message);
-	Some((group.to_owned(), code.to_owned(), message.trim().to_owned()))
-}

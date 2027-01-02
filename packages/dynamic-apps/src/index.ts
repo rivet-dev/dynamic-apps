@@ -176,7 +176,7 @@ export interface DynamicApps {
 	activate(id: string, releaseId: string): Promise<Release>;
 	/**
 	 * Sends an HTTP request to the app, as a request to its `url` does. It
-	 * needs no DNS for the app's domain.
+	 * needs no domain or DNS for the app.
 	 */
 	fetch(id: string, request: Request): Promise<Response>;
 	/** A token a browser can use to reach one actor of the app. */
@@ -212,6 +212,9 @@ const DROPPED_HEADERS = [
 	"trailer",
 	"transfer-encoding",
 	"upgrade",
+	"x-rivet-target",
+	"x-rivet-namespace",
+	"x-rivet-pool",
 ];
 
 function rivetTransport(options: DynamicAppsOptions): Transport {
@@ -367,22 +370,14 @@ export function createDynamicApps(
 
 		async fetch(id, request) {
 			const app = await locate(id);
-			if (!app.url) {
-				throw new DynamicAppsError(
-					"http_not_configured",
-					"Rivet Services has no domain for apps; set DYNAMIC_APPS_HTTP_URL",
-				);
-			}
 			const url = new URL(request.url);
 			const headers = new Headers(request.headers);
 			for (const name of DROPPED_HEADERS) headers.delete(name);
 			// Node unpacks a compressed response and leaves its
 			// `content-encoding`, which breaks the response when it is passed on.
 			headers.set("accept-encoding", "identity");
-			headers.set("x-rivet-target", "pool");
-			headers.set("x-rivet-namespace", app.namespace);
-			headers.set("x-rivet-pool", app.pool);
-			return transport.fetch(`${endpoint}${url.pathname}${url.search}`, {
+			const target = `${endpoint}/fetch/${encodeURIComponent(app.namespace)}/${encodeURIComponent(app.pool)}${url.pathname}${url.search}`;
+			return transport.fetch(target, {
 				method: request.method,
 				headers,
 				redirect: "manual",

@@ -71,12 +71,23 @@ async fn handle(
 
 fn pool_config() -> PoolConfig {
 	PoolConfig {
+		supervisor: "gantry-default".to_owned(),
 		drain_on_version_upgrade: true,
-		scale_up: ScaleUpConfig {
-			url: "http://services.internal/dynamic-apps/v1/apps/acme/scale-up?key=abc".into(),
-			timeout_ms: 35_000,
-		},
 		hostnames: Some(vec!["acme.apps.test".to_owned()]),
+		deployment: Some(DeploymentConfig {
+			source: BuildSource::Url {
+				url: "https://storage.example/8fa31c.aospkg".to_owned(),
+				sha256: "8fa31c9e".to_owned(),
+			},
+			entry: "/opt/agentos/pkgs/dynamic-app/0123456789abcdef/dist/main.mjs".to_owned(),
+			version: 4,
+			env: BTreeMap::from([("API_BASE".to_owned(), "https://api.example.com".to_owned())]),
+			limits: DeploymentLimits {
+				memory_mb: 512,
+				v8_heap_mb: 128,
+				cpu_millicores: 1000,
+			},
+		}),
 	}
 }
 
@@ -96,14 +107,50 @@ async fn the_engine_client_sends_the_pool_body_the_engine_expects() {
 			path: "/pools/default?namespace=dynamic-app-acme".into(),
 			authorization: Some("Bearer management-token".into()),
 			body: json!({
+				"supervisor": "gantry-default",
 				"drain_on_version_upgrade": true,
-				"scale_up_experimental": {
-					"url": "http://services.internal/dynamic-apps/v1/apps/acme/scale-up?key=abc",
-					"timeout_ms": 35000,
-				},
 				"hostnames": ["acme.apps.test"],
+				"deployment": {
+					"source": {
+						"type": "url",
+						"url": "https://storage.example/8fa31c.aospkg",
+						"sha256": "8fa31c9e",
+					},
+					"entry": "/opt/agentos/pkgs/dynamic-app/0123456789abcdef/dist/main.mjs",
+					"version": 4,
+					"env": { "API_BASE": "https://api.example.com" },
+					"limits": {
+						"memory_mb": 512,
+						"v8_heap_mb": 128,
+						"cpu_millicores": 1000,
+					},
+				},
 			}),
 		}]
+	);
+}
+
+#[tokio::test]
+async fn a_pool_without_an_active_release_omits_deployment() {
+	let engine = StubEngine::start(|_| (200, json!({ "pool": {} }))).await;
+	let pool = PoolConfig {
+		supervisor: "gantry-default".to_owned(),
+		drain_on_version_upgrade: true,
+		hostnames: None,
+		deployment: None,
+	};
+	engine
+		.client()
+		.put_pool("dynamic-app-acme", "default", &pool)
+		.await
+		.unwrap();
+
+	assert_eq!(
+		engine.received()[0].body,
+		json!({
+			"supervisor": "gantry-default",
+			"drain_on_version_upgrade": true,
+		})
 	);
 }
 
