@@ -176,7 +176,7 @@ export interface DynamicApps {
 	activate(id: string, releaseId: string): Promise<Release>;
 	/**
 	 * Sends an HTTP request to the app, as a request to its `url` does. It
-	 * needs no DNS for the app's domain.
+	 * needs no domain or DNS for the app.
 	 */
 	fetch(id: string, request: Request): Promise<Response>;
 	/** A token a browser can use to reach one actor of the app. */
@@ -370,12 +370,6 @@ export function createDynamicApps(
 
 		async fetch(id, request) {
 			const app = await locate(id);
-			if (!app.url) {
-				throw new DynamicAppsError(
-					"http_not_configured",
-					"Rivet Services has no domain for apps; set DYNAMIC_APPS_HTTP_URL",
-				);
-			}
 			const url = new URL(request.url);
 			const headers = new Headers(request.headers);
 			for (const name of DROPPED_HEADERS) headers.delete(name);

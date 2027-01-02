@@ -238,7 +238,9 @@ test("fetch sends the request to the app's pool as it came", async () => {
 	expect(await new Response(seen[0].init.body).text()).toBe('{"name":"x"}');
 
 	await apps.fetch("acme", new Request("https://example.com/"));
-	expect(seen[1].url).toBe("http://engine.test/fetch/dynamic-app2-acme/default/");
+	expect(seen[1].url).toBe(
+		"http://engine.test/fetch/dynamic-app2-acme/default/",
+	);
 	expect(seen[1].init.body).toBeUndefined();
 	// Where the app is was asked once, and is asked again a minute later.
 	expect(calls).toHaveLength(1);
@@ -246,10 +248,28 @@ test("fetch sends the request to the app's pool as it came", async () => {
 	await apps.fetch("acme", new Request("https://example.com/"));
 	expect(calls).toHaveLength(2);
 
-	const { apps: noDomain } = stub(() => ({ ...ACME, url: null }));
-	await expect(
-		noDomain.fetch("acme", new Request("https://example.com/")),
-	).rejects.toMatchObject({ code: "http_not_configured" });
+	const noDomainSeen: Array<{ url: string; init: RequestInit }> = [];
+	const { apps: noDomain } = stub(
+		() => ({ ...ACME, url: null }),
+		async (url, init) => {
+			noDomainSeen.push({ url, init });
+			return new Response("ok", { status: 200 });
+		},
+	);
+	const noDomainResponse = await noDomain.fetch(
+		"acme",
+		new Request("https://example.com/health?ok=1"),
+	);
+	expect(noDomainResponse.status).toBe(200);
+	expect(await noDomainResponse.text()).toBe("ok");
+	expect(noDomainSeen).toHaveLength(1);
+	expect(noDomainSeen[0].url).toBe(
+		"http://engine.test/fetch/dynamic-app2-acme/default/health?ok=1",
+	);
+	expect(noDomainSeen[0].init.redirect).toBe("manual");
+	expect(new Headers(noDomainSeen[0].init.headers).has("authorization")).toBe(
+		false,
+	);
 });
 
 test("a preview forks an app's own namespace and pool, or the one named", async () => {
