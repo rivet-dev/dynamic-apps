@@ -455,4 +455,4 @@ fn actor_key(parts: &[String]) -> String {
 
 #[cfg(test)]
 #[path = "../tests/unit/engine.rs"]
-mod tests;
+pub(crate) mod tests;

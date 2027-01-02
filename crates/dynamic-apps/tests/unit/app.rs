@@ -13,6 +13,10 @@ fn error_code(error: &anyhow::Error) -> String {
 	format!("{}.{}", error.group(), error.code())
 }
 
+fn extracted_message(error: &anyhow::Error) -> String {
+	rivet_error::RivetError::extract(error).to_string()
+}
+
 /// An Engine that records what it was asked.
 #[derive(Default)]
 struct StubEngine {
@@ -170,8 +174,12 @@ impl Releases for StubReleases {
 			.lock()
 			.unwrap()
 			.push(format!("build {app_id} {release_id}"));
-		self.set(app_id, release_id, Release::Building);
-		Ok(Release::Building)
+		let mut releases = self.releases.lock().unwrap();
+		let release = releases
+			.entry((app_id.to_owned(), release_id.to_owned()))
+			.or_insert(Release::Queued);
+		release.begin_build()?;
+		Ok(release.clone())
 	}
 
 	async fn adopt(
@@ -186,13 +194,12 @@ impl Releases for StubReleases {
 			.lock()
 			.unwrap()
 			.push(format!("adopt {app_id} {release_id} {digest}"));
-		let release = Release::Built {
-			digest: digest.to_owned(),
-			size_bytes,
-			entry: entry.to_owned(),
-		};
-		self.set(app_id, release_id, release.clone());
-		Ok(release)
+		let mut releases = self.releases.lock().unwrap();
+		let release = releases
+			.entry((app_id.to_owned(), release_id.to_owned()))
+			.or_insert(Release::Queued);
+		release.adopt(digest.to_owned(), size_bytes, entry.to_owned())?;
+		Ok(release.clone())
 	}
 
 	async fn get(&self, app_id: &str, release_id: &str) -> Result<Release> {
@@ -601,6 +608,392 @@ async fn a_failed_build_leaves_the_active_release_and_pool_alone() {
 	assert_eq!(error_code(&error), "user.release_not_built");
 	let error = harness.app().activate("nope").await.unwrap_err();
 	assert_eq!(error_code(&error), "user.release_not_found");
+}
+
+#[tokio::test]
+async fn a_failed_pool_publish_keeps_the_previous_release_active_until_retry() {
+	let mut harness = Harness::new();
+	harness.app().create(CreateInput::default()).await.unwrap();
+	let previous = harness.deploy("old", true).await;
+	let pending = harness.app().deploy(source("new")).await.unwrap();
+	harness.releases.set(
+		"acme",
+		&pending.id,
+		Release::Built {
+			digest: "sha256:new".to_owned(),
+			size_bytes: 1,
+			entry: "dist/main.mjs".to_owned(),
+		},
+	);
+
+	let unavailable = Arc::new(std::sync::atomic::AtomicBool::new(true));
+	let failed = unavailable.clone();
+	let engine = crate::engine::tests::StubEngine::start(move |_| {
+		if failed.load(Ordering::SeqCst) {
+			(503, json!({}))
+		} else {
+			(200, json!({}))
+		}
+	})
+	.await;
+	harness.deps.engine = Arc::new(crate::EngineClient::new(&engine.url, "management-token"));
+	let app = harness.app();
+	assert!(app.release_built(&pending.id).await.is_err());
+	let releases = app.releases().await.unwrap();
+	assert_eq!(releases[0].status, "building");
+	assert_eq!(releases[1].status, "active");
+	let before = app.get().unwrap();
+	assert_eq!(before.active_release, Some(previous));
+	assert_eq!(before.generation, 1);
+
+	unavailable.store(false, Ordering::SeqCst);
+	let releases = app.releases().await.unwrap();
+	assert_eq!(releases[0].id, pending.id);
+	assert_eq!(releases[0].status, "active");
+	app.release_built(&pending.id).await.unwrap();
+	assert_eq!(app.get().unwrap().generation, 2);
+}
+
+#[tokio::test]
+async fn a_rejected_deployment_stops_polling_and_can_be_published_again() {
+	let mut harness = Harness::new();
+	harness.app().create(CreateInput::default()).await.unwrap();
+	let previous = harness.deploy("old", true).await;
+	let pending = harness.app().deploy(source("new")).await.unwrap();
+	harness.releases.set(
+		"acme",
+		&pending.id,
+		Release::Built {
+			digest: "sha256:new".to_owned(),
+			size_bytes: 1,
+			entry: "dist/main.mjs".to_owned(),
+		},
+	);
+	let engine = crate::engine::tests::StubEngine::start(|_| {
+		(
+			400,
+			json!({"group":"pool","code":"invalid","message":"private value"}),
+		)
+	})
+	.await;
+	harness.deps.engine = Arc::new(crate::EngineClient::new(&engine.url, "management-token"));
+	let releases = harness.app().releases().await.unwrap();
+	assert_eq!(releases[0].status, "failed");
+	let error = releases[0].error.as_ref().unwrap();
+	assert!(error.message.contains("pool configuration"));
+	assert!(!error.message.contains("private value"));
+	assert_eq!(releases[1].id, previous);
+	assert_eq!(releases[1].status, "active");
+
+	let fixed = crate::engine::tests::StubEngine::start(|_| (200, json!({}))).await;
+	harness.deps.engine = Arc::new(crate::EngineClient::new(&fixed.url, "management-token"));
+	assert_eq!(harness.app().releases().await.unwrap(), releases);
+	let retry = harness.app().deploy(source("new")).await.unwrap();
+	assert_eq!(retry.id, pending.id);
+	assert_eq!(retry.status, "active");
+	assert_eq!(harness.app().get().unwrap().generation, 2);
+}
+
+fn built(name: &str) -> Release {
+	Release::Built {
+		digest: format!("sha256:{name}"),
+		size_bytes: 1,
+		entry: "dist/main.mjs".to_owned(),
+	}
+}
+
+/// Returns a real HTTP stub Engine backed by a mutable `(status, body)` answer.
+async fn stub_http_engine(
+	initial: (u16, Value),
+) -> (
+	Arc<Mutex<(u16, Value)>>,
+	crate::engine::tests::StubEngine,
+	Arc<dyn Engine>,
+) {
+	let response = Arc::new(Mutex::new(initial));
+	let current = response.clone();
+	let engine =
+		crate::engine::tests::StubEngine::start(move |_| current.lock().unwrap().clone()).await;
+	let client: Arc<dyn Engine> =
+		Arc::new(crate::EngineClient::new(&engine.url, "management-token"));
+	(response, engine, client)
+}
+
+#[tokio::test]
+async fn rejected_or_failed_publish_preserves_usable_state_and_preview_ttl() {
+	let mut harness = Harness::new();
+	harness
+		.app()
+		.create(fork_of("dynamic-app-shop", None))
+		.await
+		.unwrap();
+	let first = harness.deploy("first", true).await;
+	let second = harness.deploy("second", true).await;
+	// A stale build notice for an older already-built release never reactivates it.
+	harness.app().release_built(&first).await.unwrap();
+	let usable_app = harness.app().get().unwrap();
+	let usable_releases = harness.app().releases().await.unwrap();
+	assert_eq!(usable_app.active_release.as_deref(), Some(second.as_str()));
+	assert_eq!(usable_app.generation, 2);
+
+	let (response, _engine, client) = stub_http_engine((
+		400,
+		json!({"group":"pool","code":"invalid","message":"private value"}),
+	))
+	.await;
+	harness.deps.engine = client;
+	// Advance clock so any accidental preview TTL extension is visible.
+	harness.clock.store(1_000_500, Ordering::SeqCst);
+
+	for (status, body, deploy_code) in [
+		(
+			400u16,
+			json!({"group":"pool","code":"invalid","message":"private value"}),
+			Some("user.build_failed"),
+		),
+		(503u16, json!({}), None),
+	] {
+		*response.lock().unwrap() = (status, body);
+		for error in [
+			harness
+				.app()
+				.update(env(&[("API_KEY", "next")]))
+				.await
+				.unwrap_err(),
+			harness.app().activate(&first).await.unwrap_err(),
+		] {
+			assert!(!extracted_message(&error).contains("private value"));
+		}
+		let error = harness.app().deploy(source("first")).await.unwrap_err();
+		if let Some(code) = deploy_code {
+			assert_eq!(error_code(&error), code);
+		}
+		assert!(!extracted_message(&error).contains("private value"));
+		assert_eq!(harness.app().get().unwrap(), usable_app);
+		assert_eq!(harness.app().releases().await.unwrap(), usable_releases);
+	}
+
+	// Ambiguous failures keep a pending release retryable without shifting state or TTL.
+	let pending = harness.app().deploy(source("third")).await.unwrap();
+	harness.releases.set("acme", &pending.id, built("third"));
+	let builds_before = harness.releases.calls().len();
+	let before_retry = harness.app().get().unwrap();
+	harness.clock.store(1_000_800, Ordering::SeqCst);
+
+	*response.lock().unwrap() = (
+		403,
+		json!({"group":"auth","code":"forbidden","message":"token expired"}),
+	);
+	assert_eq!(
+		harness.app().releases().await.unwrap()[0].status,
+		"building"
+	);
+
+	*response.lock().unwrap() = (503, json!({}));
+	assert!(harness.app().deploy(source("third")).await.is_err());
+	assert_eq!(harness.releases.calls().len(), builds_before);
+	assert_eq!(harness.app().get().unwrap(), before_retry);
+	assert_eq!(
+		harness.app().releases().await.unwrap()[0].status,
+		"building"
+	);
+
+	// Definite rejections record `failed` (redacted) without replacing active state or TTL.
+	*response.lock().unwrap() = (
+		400,
+		json!({"group":"pool","code":"invalid","message":"private value"}),
+	);
+	let error = harness.app().deploy(source("third")).await.unwrap_err();
+	assert_eq!(error_code(&error), "user.build_failed");
+	assert!(!extracted_message(&error).contains("private value"));
+	assert_eq!(harness.app().get().unwrap(), before_retry);
+	assert_eq!(harness.app().releases().await.unwrap()[0].status, "failed");
+
+	// Recovery lets update, prior activation, and built-package retry succeed.
+	*response.lock().unwrap() = (200, json!({}));
+	let updated = harness
+		.app()
+		.update(env(&[("API_KEY", "next")]))
+		.await
+		.unwrap();
+	assert_eq!(updated.generation, 3);
+	assert_eq!(
+		harness.app().activate(&first).await.unwrap().status,
+		"active"
+	);
+	let active = harness.app().deploy(source("third")).await.unwrap();
+	assert_eq!(
+		(active.id.as_str(), active.status.as_str()),
+		(pending.id.as_str(), "active")
+	);
+	assert_eq!(harness.releases.calls().len(), builds_before);
+	assert_eq!(harness.app().get().unwrap().generation, 5);
+
+	// `pool.hostname_taken` stops polling on builds and maps on update/activate.
+	let conflict = harness.app().deploy(source("conflict")).await.unwrap();
+	harness
+		.releases
+		.set("acme", &conflict.id, built("conflict"));
+	*response.lock().unwrap() = (
+		409,
+		json!({"group":"pool","code":"hostname_taken","message":"other pool"}),
+	);
+	let releases = harness.app().releases().await.unwrap();
+	assert_eq!(releases[0].status, "failed");
+	assert_eq!(releases[0].error.as_ref().unwrap().code, "hostname_taken");
+	assert_eq!(
+		error_code(
+			&harness
+				.app()
+				.update(env(&[("API_KEY", "v2")]))
+				.await
+				.unwrap_err()
+		),
+		"user.hostname_taken"
+	);
+
+	// A fresh build returning `Built` immediately uses the same rejection handling.
+	struct ImmediateBuild(Arc<StubReleases>);
+	#[async_trait]
+	impl Releases for ImmediateBuild {
+		async fn build(
+			&self,
+			app_id: &str,
+			release_id: &str,
+			_: &BTreeMap<String, Vec<u8>>,
+		) -> Result<Release> {
+			let release = built("sync");
+			self.0.set(app_id, release_id, release.clone());
+			Ok(release)
+		}
+		async fn adopt(&self, app_id: &str, id: &str, d: &str, s: u64, e: &str) -> Result<Release> {
+			self.0.adopt(app_id, id, d, s, e).await
+		}
+		async fn get(&self, app_id: &str, id: &str) -> Result<Release> {
+			self.0.get(app_id, id).await
+		}
+		async fn destroy(&self, app_id: &str, id: &str) {
+			self.0.destroy(app_id, id).await;
+		}
+	}
+	harness.deps.releases = Arc::new(ImmediateBuild(harness.releases.clone()));
+	*response.lock().unwrap() = (
+		400,
+		json!({"group":"pool","code":"invalid","message":"private value"}),
+	);
+	let error = harness.app().deploy(source("sync")).await.unwrap_err();
+	assert_eq!(error_code(&error), "user.build_failed");
+	assert!(!extracted_message(&error).contains("private value"));
+	assert_eq!(harness.app().releases().await.unwrap()[0].status, "failed");
+	assert_eq!(
+		harness.app().get().unwrap().active_release.as_deref(),
+		Some(pending.id.as_str())
+	);
+}
+
+#[tokio::test]
+async fn failed_promotion_and_cross_app_rejection_preserve_isolation_and_repromotion() {
+	let releases = Arc::new(StubReleases::default());
+	let prod_response = Arc::new(Mutex::new((200u16, json!({}))));
+	let current_prod = prod_response.clone();
+	let engine = crate::engine::tests::StubEngine::start(move |request| {
+		if request.method == "POST" && request.path == "/namespaces" {
+			let name = request.body["name"].as_str().unwrap_or_default();
+			return (
+				200,
+				json!({ "namespace": { "name": name, "status": "live" } }),
+			);
+		}
+		if request.path.contains("namespace=dynamic-app-prod") {
+			return current_prod.lock().unwrap().clone();
+		}
+		(200, json!({}))
+	})
+	.await;
+	let deps = Deps {
+		engine: Arc::new(crate::EngineClient::new(&engine.url, "management-token")),
+		releases: releases.clone(),
+		supervisor_pool: DEFAULT_SUPERVISOR_POOL.to_owned(),
+		release_url: Arc::new(|digest| Ok(format!("http://store.test/{digest}"))),
+		http: Some(AppHttp::parse("https://apps.test").unwrap()),
+		fork_namespaces: Vec::new(),
+		preview_ttl_ms: 1_000,
+		now_ms: Arc::new(|| 1_000_000),
+	};
+	let (staging_store, prod_store) = (
+		MemStore(Mutex::new(AppState::default())),
+		MemStore(Mutex::new(AppState::default())),
+	);
+	let (staging_change, prod_change) = (tokio::sync::Mutex::new(()), tokio::sync::Mutex::new(()));
+	let staging = App {
+		app_id: "staging",
+		deps: &deps,
+		store: &staging_store,
+		change: &staging_change,
+	};
+	let prod = App {
+		app_id: "prod",
+		deps: &deps,
+		store: &prod_store,
+		change: &prod_change,
+	};
+	let promote = |release: &str| Deploy {
+		source: None,
+		from: Some(DeployFrom {
+			app: "staging".to_owned(),
+			release: release.to_owned(),
+		}),
+	};
+
+	staging.create(CreateInput::default()).await.unwrap();
+	prod.create(CreateInput::default()).await.unwrap();
+	let v1 = staging.deploy(source("v1")).await.unwrap().id;
+	releases.set("staging", &v1, built("v1"));
+	staging.release_built(&v1).await.unwrap();
+	let prod_v0 = prod.deploy(source("prod-v0")).await.unwrap().id;
+	releases.set("prod", &prod_v0, built("prod-v0"));
+	prod.release_built(&prod_v0).await.unwrap();
+	let prod_before = prod.get().unwrap();
+
+	// Rejecting `prod` keeps `prod` on `prod_v0` while `staging` deploys `v2` cleanly.
+	*prod_response.lock().unwrap() = (
+		400,
+		json!({"group":"pool","code":"invalid","message":"private value"}),
+	);
+	let error = prod.deploy(promote(&v1)).await.unwrap_err();
+	assert_eq!(error_code(&error), "user.build_failed");
+	assert!(!extracted_message(&error).contains("private value"));
+	let v2 = staging.deploy(source("v2")).await.unwrap().id;
+	releases.set("staging", &v2, built("v2"));
+	staging.release_built(&v2).await.unwrap();
+	assert_eq!(
+		staging.get().unwrap().active_release.as_deref(),
+		Some(v2.as_str())
+	);
+	assert_eq!(prod.get().unwrap(), prod_before);
+
+	// After failed adopt, deploying `source("v1")` directly reuses the adopted release.
+	*prod_response.lock().unwrap() = (200, json!({}));
+	assert_eq!(prod.deploy(source("v1")).await.unwrap().status, "active");
+	assert_eq!(prod.deploy(promote(&v2)).await.unwrap().status, "active");
+	assert_eq!(prod.get().unwrap().generation, 3);
+
+	// Re-promoting prior `v1` fails safely on 503 and activates cleanly once accepted.
+	*prod_response.lock().unwrap() = (503, json!({}));
+	assert!(prod.deploy(promote(&v1)).await.is_err());
+	assert_eq!(
+		prod.get().unwrap().active_release.as_deref(),
+		Some(v2.as_str())
+	);
+	assert_eq!(prod.get().unwrap().generation, 3);
+
+	*prod_response.lock().unwrap() = (200, json!({}));
+	let re_promoted = prod.deploy(promote(&v1)).await.unwrap();
+	assert_eq!(
+		(re_promoted.id.as_str(), re_promoted.status.as_str()),
+		(v1.as_str(), "active")
+	);
+	assert_eq!(prod.get().unwrap().generation, 4);
 }
 
 #[tokio::test]

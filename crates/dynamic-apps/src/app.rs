@@ -671,13 +671,57 @@ impl App<'_> {
 		})
 	}
 
-	async fn put_pool_for(&self, state: &AppState) -> Result<PoolConfig> {
-		let pool = self.pool_config(state)?;
+	/// Publishes `pool` onto the Engine, translating `pool.hostname_taken` once
+	/// for every caller (`create`, `update`, `activate`, `deploy`, `release_built`).
+	async fn put_pool(&self, namespace: &str, pool_name: &str, pool: &PoolConfig) -> Result<()> {
 		self.deps
 			.engine
-			.put_pool(&self.namespace(), &self.pool_name(), &pool)
+			.put_pool(namespace, pool_name, pool)
+			.await
+			.map_err(|error| {
+				if is_engine_error(&error, "pool", "hostname_taken") {
+					user_error(
+						"hostname_taken",
+						format!(
+							"the hostname of app {} belongs to another pool",
+							self.app_id
+						),
+					)
+				} else {
+					error
+				}
+			})
+	}
+
+	async fn put_pool_for(&self, state: &AppState) -> Result<PoolConfig> {
+		let pool = self.pool_config(state)?;
+		self.put_pool(&self.namespace(), &self.pool_name(), &pool)
 			.await?;
 		Ok(pool)
+	}
+
+	/// Maps definite Engine pool-configuration rejections to existing redacted
+	/// error codes. Ambiguous or transient errors return `None` so callers keep
+	/// them retryable instead of marking a release failed.
+	fn pool_rejection(&self, error: &anyhow::Error) -> Option<(&'static str, String)> {
+		if is_engine_error(error, "pool", "invalid") {
+			return Some((
+				"build_failed",
+				"The package was built, but the Engine rejected the pool configuration.".to_owned(),
+			));
+		}
+		error
+			.downcast_ref::<rivet_error::RivetError>()
+			.filter(|error| error.group() == "user" && error.code() == "hostname_taken")
+			.and_then(|error| error.message.clone())
+			.map(|message| ("hostname_taken", message))
+	}
+
+	fn map_deploy_rejection(&self, error: anyhow::Error) -> anyhow::Error {
+		match self.pool_rejection(&error) {
+			Some((code, message)) => user_error(code, message),
+			None => error,
+		}
 	}
 
 	/// Whether a preview may be forked from this namespace. Services holds a
@@ -757,23 +801,8 @@ impl App<'_> {
 		let namespace = self.create_namespace(fork.as_ref()).await?;
 		let pool_name = fork.as_ref().and_then(|fork| fork.pool.clone());
 		let pool = self.pool_config(&state)?;
-		let put = self
-			.deps
-			.engine
-			.put_pool(&namespace, pool_name.as_deref().unwrap_or(POOL), &pool)
-			.await;
-		if let Err(error) = put {
-			if is_engine_error(&error, "pool", "hostname_taken") {
-				return Err(user_error(
-					"hostname_taken",
-					format!(
-						"the hostname of app {} belongs to another pool",
-						self.app_id
-					),
-				));
-			}
-			return Err(error);
-		}
+		self.put_pool(&namespace, pool_name.as_deref().unwrap_or(POOL), &pool)
+			.await?;
 		let now = self.now();
 		let expires_at_ms = fork.as_ref().map(|_| now + self.deps.preview_ttl_ms);
 		let state = self.change_state(|state| {
@@ -923,6 +952,19 @@ impl App<'_> {
 		}
 	}
 
+	/// Activates a release already recorded as `Built`, publishing the bumped
+	/// generation to the Engine before changing state.
+	async fn activate_existing(&self, mut next: AppState, id: &str) -> Result<ReleaseView> {
+		next.activate(id);
+		let pool = self.put_pool_for(&next).await?;
+		let state = self.change_state(|state| {
+			state.activate(id);
+			state.pool = Some(pool);
+			state.clone()
+		});
+		self.release_view(&state, id)
+	}
+
 	async fn deploy_source(&self, source: SourceFiles) -> Result<ReleaseView> {
 		let files = source_bytes(source)?;
 		validate_source(&files)?;
@@ -931,18 +973,37 @@ impl App<'_> {
 		let state = self.created()?;
 		// The same source again: there is nothing to build.
 		if let Some(Release::Built { .. }) = state.release(&id) {
-			let mut next = state.clone();
-			next.activate(&id);
-			let pool = self.put_pool_for(&next).await?;
-			let state = self.change_state(|state| {
-				state.activate(&id);
-				state.pool = Some(pool);
-				state.clone()
-			});
-			return self.release_view(&state, &id);
+			return self
+				.activate_existing(state, &id)
+				.await
+				.map_err(|error| self.map_deploy_rejection(error));
 		}
-		let release = self.deps.releases.build(self.app_id, &id, &files).await?;
-		self.record(&id, release).await
+		// A failed or rejected publish can leave an immutable package in the
+		// release actor. Reuse it before asking to build the same source again.
+		let release = match state.release(&id) {
+			Some(Release::Queued | Release::Building | Release::Failed { .. }) => {
+				let release = self.deps.releases.get(self.app_id, &id).await?;
+				if matches!(release, Release::Built { .. } | Release::Building) {
+					release
+				} else {
+					self.deps.releases.build(self.app_id, &id, &files).await?
+				}
+			}
+			// Avoid an extra RPC on fresh deploys; only check the release actor
+			// if starting the build failed (e.g., an already-adopted package).
+			_ => match self.deps.releases.build(self.app_id, &id, &files).await {
+				Ok(release) => release,
+				Err(error) => match self.deps.releases.get(self.app_id, &id).await {
+					Ok(release @ Release::Built { .. }) => release,
+					_ => return Err(error),
+				},
+			},
+		};
+		let view = self.record_build(&id, release).await?;
+		if let Some(error) = view.error {
+			return Err(user_error(&error.code, error.message));
+		}
+		Ok(view)
 	}
 
 	/// Takes a release another app built, without building it again.
@@ -978,39 +1039,63 @@ impl App<'_> {
 			.releases
 			.adopt(self.app_id, &from.release, &digest, size_bytes, &entry)
 			.await?;
-		self.record(&from.release, release).await
+		self.record(&from.release, release)
+			.await
+			.map_err(|error| self.map_deploy_rejection(error))
 	}
 
-	/// Records what a release is now. One that turns built becomes the
-	/// release that serves and publishes its deployment onto the Engine pool.
+	/// Records a build outcome, turning definite Engine pool rejections into a
+	/// redacted `Failed` record without replacing the active release.
+	async fn record_build(&self, id: &str, release: Release) -> Result<ReleaseView> {
+		match self.record(id, release).await {
+			Ok(view) => Ok(view),
+			Err(error) => {
+				let Some((code, message)) = self.pool_rejection(&error) else {
+					return Err(error);
+				};
+				self.record(
+					id,
+					Release::Failed {
+						code: code.to_owned(),
+						message,
+					},
+				)
+				.await
+			}
+		}
+	}
+
+	/// Leave a completed build pending until the Engine accepts its deployment.
+	/// A failed publish can then be retried by the build notice or a release poll.
 	async fn record(&self, id: &str, release: Release) -> Result<ReleaseView> {
-		let now = self.now();
-		let (state, activated, dropped) = self.change_state(|state| {
-			let built = matches!(release, Release::Built { .. });
-			let was_built = matches!(state.release(id), Some(Release::Built { .. }));
-			match state.releases.iter_mut().find(|record| record.id == id) {
-				Some(record) => record.release = release,
-				None => state.releases.push(ReleaseRecord {
-					id: id.to_owned(),
-					created_at_ms: now,
-					release,
-				}),
+		let mut next = self.store.get();
+		let activate = matches!(release, Release::Built { .. });
+		match next.releases.iter_mut().find(|record| record.id == id) {
+			Some(record) => record.release = release,
+			None => next.releases.push(ReleaseRecord {
+				id: id.to_owned(),
+				created_at_ms: self.now(),
+				release,
+			}),
+		}
+		if activate {
+			next.activate(id);
+			next.pool = Some(self.put_pool_for(&next).await?);
+		}
+		let dropped = next.trim_releases(id);
+		let view = self.release_view(&next, id)?;
+		self.change_state(|state| {
+			state.releases = next.releases;
+			if activate {
+				state.active_release = next.active_release;
+				state.generation = next.generation;
+				state.pool = next.pool;
 			}
-			let activated = built && !was_built;
-			if activated {
-				state.activate(id);
-			}
-			let dropped = state.trim_releases(id);
-			(state.clone(), activated, dropped)
 		});
 		for dropped in dropped {
 			self.deps.releases.destroy(self.app_id, &dropped).await;
 		}
-		if activated {
-			let pool = self.put_pool_for(&state).await?;
-			self.change_state(|state| state.pool = Some(pool));
-		}
-		self.release_view(&state, id)
+		Ok(view)
 	}
 
 	/// A build ended. Reads how from the release itself. A notice for a
@@ -1019,11 +1104,14 @@ impl App<'_> {
 	pub(crate) async fn release_built(&self, id: &str) -> Result<()> {
 		let _change = self.change.lock().await;
 		let state = self.store.get();
+		if state.created_at_ms.is_none() || state.deleting {
+			return Ok(());
+		}
 		if !matches!(state.release(id), Some(Release::Queued | Release::Building)) {
 			return Ok(());
 		}
 		let release = self.deps.releases.get(self.app_id, id).await?;
-		self.record(id, release).await?;
+		self.record_build(id, release).await?;
 		Ok(())
 	}
 
@@ -1065,15 +1153,7 @@ impl App<'_> {
 				))
 			}
 		}
-		let mut next = state.clone();
-		next.activate(id);
-		let pool = self.put_pool_for(&next).await?;
-		let state = self.change_state(|state| {
-			state.activate(id);
-			state.pool = Some(pool);
-			state.clone()
-		});
-		self.release_view(&state, id)
+		self.activate_existing(state, id).await
 	}
 
 	/// A token that reaches one actor of the app and nothing else. Getting
